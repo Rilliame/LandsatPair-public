@@ -1,0 +1,242 @@
+[
+  {
+    "path": "experiments/gee_matching/build_rule_explorer.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\build_rule_explorer.py",
+    "bytes": 5400,
+    "sha256": "130586ce37e5932dbb1e0df0b2da48d00ff39dbd7ff1291b9196f9fff3ccc939"
+  },
+  {
+    "path": "experiments/gee_matching/export_results_csv.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\export_results_csv.py",
+    "bytes": 6966,
+    "sha256": "dd33d5ab66152daf6b94d13d6e237a8872c513c22ec25162fe07d62e0427df62"
+  },
+  {
+    "path": "experiments/gee_matching/export_review_kml.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\export_review_kml.py",
+    "bytes": 7544,
+    "sha256": "4b8cd123ab5664f1a2ff6c99a608b111a79110251d3c18455fa0c3ba7ed34645"
+  },
+  {
+    "path": "experiments/gee_matching/extract_samples.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\extract_samples.py",
+    "bytes": 12893,
+    "sha256": "64433178fe2a8e9f7987cde8b8496b1468b33d9b706e3cb9db868a09d837939a"
+  },
+  {
+    "path": "experiments/gee_matching/finalize_phase.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\finalize_phase.py",
+    "bytes": 9837,
+    "sha256": "4295312db83fa8ebf596ae678665007227e7066f9883642f9f8d8ee8edc4cdb0"
+  },
+  {
+    "path": "experiments/gee_matching/match_landsat.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\match_landsat.py",
+    "bytes": 297,
+    "sha256": "634434934f088d7f7770f178375b1570a74caa58f9baa3c1fecb3879e6b6bef6"
+  },
+  {
+    "path": "experiments/gee_matching/README.md",
+    "source": "D:\\example\\research\\LandsatPair experiment\\README.md",
+    "bytes": 8312,
+    "sha256": "0c135d6ee7a4a615536611c51e2231c7d64fcdafbf1170e3aa63d5e861789b91"
+  },
+  {
+    "path": "experiments/gee_matching/requirements.txt",
+    "source": "D:\\example\\research\\LandsatPair experiment\\requirements.txt",
+    "bytes": 43,
+    "sha256": "d4fe101852fe28bc84f81af629d4c42bd622dca9ea84299ffe7285583d5447d8"
+  },
+  {
+    "path": "experiments/gee_matching/rescreen.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\rescreen.py",
+    "bytes": 2528,
+    "sha256": "74ee8e4f76d189b3c1186e28c597a58ed32046ba4a4e9884af353c0707c8c44a"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/batch_landsat.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\batch_landsat.py",
+    "bytes": 22352,
+    "sha256": "7171a7cc7a16f902c06fcc93c66b9104010cf14e209d9f7d48e962f49c4b3d1d"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/CLOUD_BATCH_RUNBOOK.md",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\CLOUD_BATCH_RUNBOOK.md",
+    "bytes": 5456,
+    "sha256": "9311e9d6c61547607a4f285fd5c71a491b81511663ee18d70933ccb33987304f"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/cloud_pilot_20261126/check_environment.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\cloud_pilot_20261126\\check_environment.py",
+    "bytes": 1960,
+    "sha256": "d53edd8061dc3d241eb165188464bae73eda1583e5a72cbe689ccbc5c5b5cf5d"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/cloud_pilot_20261126/check_monitoring.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\cloud_pilot_20261126\\check_monitoring.py",
+    "bytes": 2339,
+    "sha256": "1175aed6018459923f5bc01dd37cce5d7a706faa30de2e43011c814d9982da0e"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/cloud_pilot_20261126/download_pilot.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\cloud_pilot_20261126\\download_pilot.py",
+    "bytes": 3069,
+    "sha256": "f3eb14542a5860b7436d0a627b08405b6138eb8e0a9b48e5216b1967abf6e3cf"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/cloud_pilot_20261126/verify_pilot.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\cloud_pilot_20261126\\verify_pilot.py",
+    "bytes": 6331,
+    "sha256": "22aa636bfe012fa3bc148e474e6bc72d4cb14e92c149ea37acb09556b7d02884"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/download_landsat_drive.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\download_landsat_drive.py",
+    "bytes": 4318,
+    "sha256": "57e3f790c3073abce616f1966c284c8e48720bacf3a62f0259b8deed06b69dee"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/landsat_mpc_pipeline.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\landsat_mpc_pipeline.py",
+    "bytes": 64898,
+    "sha256": "f746a1420c4c346a65f3f14c1edb3f7af2f8f33373e332213d72dcef4fcf978a"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/MPC/landsat_mpc_pipeline.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\MPC\\landsat_mpc_pipeline.py",
+    "bytes": 58080,
+    "sha256": "e9d0590211fc1439ef58fea0454c3885119fe0104af0e289c200491eeeb8eb53"
+  },
+  {
+    "path": "experiments/gee_matching/试跑区/最终代码match_landsat.py",
+    "source": "D:\\example\\research\\LandsatPair experiment\\试跑区\\最终代码match_landsat.py",
+    "bytes": 40064,
+    "sha256": "af19ed7b32e46353512e74cf3a468d9f278ee6dabba7006f5ff28101cd244878"
+  },
+  {
+    "path": "experiments/input_preparation_20261202/match_landsat.py",
+    "source": "D:\\example\\research\\归档\\20261202_LandsatPair_非正式运行脚本\\match_landsat.py",
+    "bytes": 56447,
+    "sha256": "589fc652fe0a1dc7c3e27b5bd380732b1980d71716d3e9a24b836f90a6d9a0e5"
+  },
+  {
+    "path": "experiments/input_preparation_20261202/prepare_landsat_coordinates.py",
+    "source": "D:\\example\\research\\归档\\20261202_LandsatPair_非正式运行脚本\\prepare_landsat_coordinates.py",
+    "bytes": 15769,
+    "sha256": "7df653150b1dabfe265af7bbe3656f8935f3ed2d1735ebe0ffeeda07e16e7f0b"
+  },
+  {
+    "path": "experiments/input_preparation_20261202/prepare_landsat_hourly_tables.py",
+    "source": "D:\\example\\research\\归档\\20261202_LandsatPair_非正式运行脚本\\prepare_landsat_hourly_tables.py",
+    "bytes": 16031,
+    "sha256": "92059ff80482ece294c14cb5df424d03eb2eed71496716c797119ba881ebcc81"
+  },
+  {
+    "path": "experiments/input_preparation_20261202/run_gee_with_log.cmd",
+    "source": "D:\\example\\research\\归档\\20261202_LandsatPair_非正式运行脚本\\run_gee_with_log.cmd",
+    "bytes": 1997,
+    "sha256": "7189bc9fc626f354d4de7e788940f5b7dd7685d197d0f5b93e742cea689f8c9d"
+  },
+  {
+    "path": "experiments/mpc_pilot_20261126/check_integrated_pipeline.py",
+    "source": "D:\\example\\research\\tmp\\mpc_server_evaluation_20261126\\check_integrated_pipeline.py",
+    "bytes": 14064,
+    "sha256": "038ee11f26fec1c6ba1aef94c7ad3cc73057ec810716bcf415a40d703584f873"
+  },
+  {
+    "path": "experiments/mpc_pilot_20261126/compare_pilot.py",
+    "source": "D:\\example\\research\\tmp\\mpc_server_evaluation_20261126\\compare_pilot.py",
+    "bytes": 5044,
+    "sha256": "b14d155655a4828218b286ae42e132ba4ad20bbfd1c7363df742b75bf345f018"
+  },
+  {
+    "path": "experiments/mpc_pilot_20261126/landsat_common.py",
+    "source": "D:\\example\\research\\tmp\\mpc_server_evaluation_20261126\\landsat_common.py",
+    "bytes": 17960,
+    "sha256": "b168043df9b37c58057aa3ab3e86b81f7c5d4806ac7256f7c3813bb9ea82cc21"
+  },
+  {
+    "path": "experiments/mpc_pilot_20261126/make_public_samples.py",
+    "source": "D:\\example\\research\\tmp\\mpc_server_evaluation_20261126\\make_public_samples.py",
+    "bytes": 1651,
+    "sha256": "7fc215b5759ac7d5309a8d300627824fb62d0c3fdf0adb8c6930d891374cdb25"
+  },
+  {
+    "path": "experiments/mpc_pilot_20261126/match_planetary_computer.py",
+    "source": "D:\\example\\research\\tmp\\mpc_server_evaluation_20261126\\match_planetary_computer.py",
+    "bytes": 18136,
+    "sha256": "abf47d92922762ac5ed01fd0d8aec30d5bbf214f6564d86d71913a4e7e68a3d4"
+  },
+  {
+    "path": "experiments/mpc_pilot_20261126/README.md",
+    "source": "D:\\example\\research\\tmp\\mpc_server_evaluation_20261126\\README.md",
+    "bytes": 4152,
+    "sha256": "44a3dc2cc79bd489378d673c7440bc5f24942069046d053798c0eed97df654fc"
+  },
+  {
+    "path": "experiments/mpc_pilot_20261126/requirements.txt",
+    "source": "D:\\example\\research\\tmp\\mpc_server_evaluation_20261126\\requirements.txt",
+    "bytes": 127,
+    "sha256": "03f3e6442eda7680a218f6ca0e45051545560ccafe6fe40fe926eb2272e852c3"
+  },
+  {
+    "path": "server/LandsatPair/mpc_optimization_20261203/benchmark_mpc.py",
+    "source": "D:\\example\\research\\LandsatPair\\mpc_optimization_20261203\\benchmark_mpc.py",
+    "bytes": 18131,
+    "sha256": "aa33063919ddeb3d23690c571719790d63f53ceac78511925676c8269f768eee"
+  },
+  {
+    "path": "server/LandsatPair/mpc_optimization_20261203/README.md",
+    "source": "D:\\example\\research\\LandsatPair\\mpc_optimization_20261203\\README.md",
+    "bytes": 12126,
+    "sha256": "9fd32272780c0031570652cc8cd638ad8324c075896bf1898c3cab837e832264"
+  },
+  {
+    "path": "experiments/reuse_estimation/estimate_landsat_reuse_20261126.py",
+    "source": "D:\\example\\research\\tmp\\estimate_landsat_reuse_20261126.py",
+    "bytes": 14044,
+    "sha256": "30f54e8f5f3f72a7a8496666fda2813497e7bc2f750ca488410d0e0eed7ae689"
+  },
+  {
+    "path": "experiments/input_preparation_20261202/run_mpc_with_log_F_before_nested_path_fix.cmd",
+    "source": "D:\\example\\research\\tmp\\run_mpc_with_log_F_before_nested_path_fix.cmd",
+    "bytes": 3258,
+    "sha256": "81ebf3976d8148cef07f73b264d7cc9a7a5b4b0eb9143cf2560eacaad3e958a9"
+  },
+  {
+    "source": "C:\\Users\\example\\Documents\\research\\LandsatPair\\landsat_monthly\\core.py",
+    "bytes": 20338,
+    "sha256": "baaf63bee13778d23cc3d9ec54dd9fccfb116f90390efa898781424adb129ebd",
+    "duplicate_of": "server/LandsatPair/mpc_monthly_v1/core.py"
+  },
+  {
+    "source": "C:\\Users\\example\\Documents\\research\\LandsatPair\\landsat_monthly\\export.py",
+    "bytes": 9537,
+    "sha256": "b54add95ec0fde53a3feca9feee8eccd857d1d8ab5078c2ea1feaf96d0350f08",
+    "duplicate_of": "server/LandsatPair/mpc_monthly_v1/export.py"
+  },
+  {
+    "source": "C:\\Users\\example\\Documents\\research\\LandsatPair\\landsat_monthly\\landsat_monthly.py",
+    "bytes": 10990,
+    "sha256": "68d25a87b9ae58617ea9ea78ecf25dc2f3340c1310f2e359910b7bb6cb9356d7",
+    "duplicate_of": "server/LandsatPair/mpc_monthly_v1/landsat_monthly.py"
+  },
+  {
+    "source": "C:\\Users\\example\\Documents\\research\\LandsatPair\\landsat_monthly\\pixels.py",
+    "bytes": 22691,
+    "sha256": "faa551ca2dec345225ae514fd3029377503b4c081129bc3b6841ed0efc6da3e5",
+    "duplicate_of": "server/LandsatPair/mpc_monthly_v1/pixels.py"
+  },
+  {
+    "source": "C:\\Users\\example\\Documents\\research\\LandsatPair\\landsat_monthly\\README.md",
+    "bytes": 4177,
+    "sha256": "4250defac0a7befc450418cbb6e15d25a183d2ef41bc7f8b766f2ea8ce604bbd",
+    "duplicate_of": "server/LandsatPair/mpc_monthly_v1/README.md"
+  },
+  {
+    "source": "C:\\Users\\example\\Documents\\research\\LandsatPair\\landsat_monthly\\test_recovery.py",
+    "bytes": 4829,
+    "sha256": "a74e7811d99f767faa003e331b0af8410527631d4cf6c9e5e9f3f042e4cd5a16",
+    "duplicate_of": "server/LandsatPair/mpc_monthly_v1/test_recovery.py"
+  }
+]

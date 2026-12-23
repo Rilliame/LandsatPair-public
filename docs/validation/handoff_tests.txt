@@ -1,0 +1,9 @@
+PASS run
+PASS failed
+PASS finished_with_open_months
+PASS retry_wait
+PASS incomplete year
+PASS prior still running
+PASS missing files block launch
+PASS simulated complete handover
+PASS maintenance pause

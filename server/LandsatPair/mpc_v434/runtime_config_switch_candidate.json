@@ -1,0 +1,30 @@
+{
+  "mpc": {
+    "enabled": true,
+    "workers": 8,
+    "cache_mb": 256,
+    "handles": 16,
+    "http_timeout": 25,
+    "connect_timeout": 10,
+    "attempts": 2,
+    "request_timeout": 90
+  },
+  "gee": {
+    "enabled": false,
+    "canonical_write_enabled": false,
+    "projects": []
+  },
+  "global": {
+    "memory_gib": 16,
+    "min_free_gib": 30,
+    "disk_guard_gib": 2,
+    "checkpoint_blocks": 16,
+    "checkpoint_seconds": 1,
+    "scene_timeout": 300,
+    "max_attempts": 3,
+    "reload_seconds": 2,
+    "log_seconds": 5,
+    "export_enabled": false,
+    "catalog_workers": 16
+  }
+}

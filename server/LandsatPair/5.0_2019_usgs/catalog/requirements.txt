@@ -1,0 +1,5 @@
+numpy
+pyarrow
+requests
+shapely>=2
+pystac-client

@@ -1,0 +1,7 @@
+numpy
+pyarrow>=18
+rasterio>=1.4,<2
+shapely>=2,<3
+requests
+pystac-client>=0.8,<1
+planetary-computer>=1,<2

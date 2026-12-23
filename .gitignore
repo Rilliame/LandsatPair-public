@@ -1,0 +1,52 @@
+# Environments and caches
+.venv*/
+venv*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.idea/
+.vscode/
+
+# Production inputs, ledgers, downloaded imagery, and generated results
+**/runs/
+**/data/
+**/data_*/
+**/catalog_run/
+**/outputs/
+**/results/
+**/logs/
+**/run_logs/
+**/cache/
+**/checkpoints/
+**/tmp/
+**/sparse/
+**/batches/
+*.sqlite*
+*.db
+*.parquet
+*.csv
+*.tif
+*.tiff
+*.zip
+*.7z
+*.b64
+*.log
+*.lock
+*.exe
+
+# Machine-specific configuration and credentials
+.env
+.env.*
+!.env.example
+**/gee.local.json
+**/gee_2019.json
+**/gee_2023.json
+**/gee_approvals.json
+**/credentials*
+**/secrets*
+*.pem
+*.key
+*.p12
+
+# Source backups are deliberately retained as historical code.

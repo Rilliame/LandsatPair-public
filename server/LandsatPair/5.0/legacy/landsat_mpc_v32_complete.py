@@ -1,0 +1,4136 @@
+# -*- coding: utf-8 -*-
+"""Landsat MPC V3.2 standalone source bundle (2026-12-04).
+
+Keep this file in D:/example/LandsatPair/LandsatPair/mpc_v3/.
+All project modules are included below as readable Python source.
+Original module namespaces are retained to avoid symbol collisions and preserve
+the V2 cache schema, identifiers, native-grid rules and scientific semantics.
+Requires the existing third-party Python packages; no sibling .py files needed.
+No matching is permitted without --execute; the V2 process guard is unchanged.
+Integrity and recovery revision; full matching not production-validated.
+"""
+import linecache as _bundle_linecache
+import sys as _bundle_sys
+import types as _bundle_types
+
+def _load_embedded_module(name, source):
+    """Load only the fixed, embedded project source; never read external code."""
+    filename = str(__file__) + "::" + name + ".py"
+    module = _bundle_types.ModuleType(name)
+    module.__file__ = __file__
+    module.__package__ = ""
+    if name in _bundle_sys.modules:
+        raise RuntimeError("Unexpected module already loaded: " + name)
+    _bundle_sys.modules[name] = module
+    _bundle_linecache.cache[filename] = (
+        len(source), None, source.splitlines(keepends=True), filename
+    )
+    try:
+        exec(compile(source, filename, "exec", dont_inherit=True), module.__dict__)
+    except BaseException:
+        _bundle_sys.modules.pop(name, None)
+        raise
+    return module
+
+
+
+# ===== Embedded module: landsat_mpc_pipeline =====
+_load_embedded_module('landsat_mpc_pipeline', r'''"""Landsat Collection 2 Level-2 水质匹配（Microsoft Planetary Computer）。
+
+运行环境建议 Python 3.11 或 3.13。先在虚拟环境安装依赖：
+    python -m pip install "rasterio>=1.4,<2" "pystac-client>=0.8,<1" "planetary-computer>=1,<2" "shapely>=2,<3" "pyarrow>=18" numpy
+Windows 上虚拟环境宜放在英文路径，避免部分 GDAL 版本读取中文路径中的证书失败。
+
+直接运行会读取脚本旁的完整编号分片目录，并使用 Windows i9-14900K、128 GB 内存的默认设置。
+可从命令行覆盖输入、输出和并发数：
+    python landsat_mpc_pipeline.py --input observations.parquet --output result_3x3
+    python landsat_mpc_pipeline.py --input observations.parquet --output result_5x5 --size 5 --workers 4
+
+输入至少有 record_id、longitude、latitude、date_label 四列。record_id 在整个输入中唯一，
+经纬度为 WGS84 原始坐标，date_label 为 YYYY-MM-DD。可选 sample_timestamp_utc 须带时区。
+目录只读名为 source-N.parquet 的直接分片，严格按整数编号和分片内物理行序处理。
+异常记录写入各批 input_anomalies.parquet，含原字段、文件、1 起算的行号和原因。
+缺失或重复 ID 的记录只进入异常表，其他有唯一 ID 的拒配行也在观测表保留状态。
+输入文件异常存于 input_file_anomalies.json，后续可读分片继续运行。
+
+默认一次完成索引、匹配、提取和合并。--mode index 可预建索引，--mode match 使用已有索引
+跳过在线 STAC 查询。像元读取仍访问 MPC 的 COG。原参数重跑会校验并跳过已完成批次。
+修改时间窗、传感器、Tier、邻域或水体规则时，请指定新的输出目录。仅调并发时可以续跑。
+默认检索 Tier 1 和 Tier 2。窗口内每个候选产品独立配对并提取，同景的不同版本也保留。
+QA/MNDWI 只标注筛选结果。缺格、云和九格均不通过的配对仍写入主表。
+九格保存产品提供的光学 DN、地表反射率和可对齐的地表温度。异网格波段只记元数据。
+pair_id / pixel_id 是源内唯一键，product_pair_id / product_pixel_id 用于匹配 GEE 同一产品。
+本版新增候选和波段字段，请用新输出目录。仅复现 Tier 1 搜索时传 --no-include-tier2。
+
+结果保存在 batches/，启用合并时也会生成 combined/ 中的四张 Parquet 表。
+默认分批保存完整结果，避免全库再读写一遍。需要额外生成合并表时加 --combine。
+终端实时显示分片、目录查询提交与返回、影像读取和 Parquet 写入进度。
+run_manifest.json 记录每批时间与读取块数。worker_seconds 是工作线程耗时之和，
+decoded_bytes 是解码后的数据量。run_summary.json 记录本次运行的实际墙钟时间。
+"""
+
+from pathlib import Path
+
+
+# ===== 前置设置：通常只改这里。相对路径都以这个脚本所在目录为基准。 =====
+INPUT_PARQUET = Path("master_database_parquet_v7_20261126") / "data"  # 当前的编号分片目录。
+OUTPUT_DIR = Path("mpc_result_3x3_server")       # 批次大小已调整，服务器版使用独立输出目录。
+INDEX_FILE = Path("mpc_landsat_catalog.sqlite") # 可在不同邻域实验间共用。换新索引时使用新输出目录。
+SEARCH_DAYS = 10                                # 实测时刻/日期两侧的候选窗口。日期不明时区仍保留 ±14 小时余量。
+NEIGHBORHOOD = 3                                # 3 或 5，写出全部原生格位。
+MISSIONS_TO_USE = ("LT04", "LT05", "LE07", "LC08", "LC09")
+INCLUDE_TIER2 = True                            # 完整留存口径默认检索 Tier 1 和 Tier 2。
+WATER_RULE = None                               # None 仅提取。也可设 "qa_water"、"mndwi"、"and" 或 "or"。
+MIN_MNDWI = None                                # 使用 MNDWI 规则时填阈值，如 0.0。
+MAX_DISTANCE_M = None                           # 可选。仅约束邻域最近合格格，单位为米。
+BATCH_SIZE = 2048                               # 每批实测记录数。大批次减少小文件及重复图块读取。
+SCENE_WORKERS = 12                              # 单进程同时读取的影像数上限，受服务器网络和 MPC 限流影响。
+CACHE_MB = 8192                                 # 原生图块缓存上限，按 MiB 计。内存随使用增长。
+ID_SCAN_CACHE_MB = 512                          # 全量去重预检的 SQLite 页缓存上限，按 MiB 计。
+INDEX_TILE_DEGREES = 5                          # 建目录索引的空间分区，时间按月。像元位置仍用原始经纬度。
+MAX_INDEX_PAGES = 100                           # 单格单月分页保护。超过即停止，索引不会写入残页。
+COMBINE_TABLES = False                          # 分批表保留全部数据。按需用 --combine 额外生成合并表。
+# ===== 前置设置结束 =====
+
+import argparse
+from bisect import bisect_left
+from collections import Counter, OrderedDict, defaultdict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
+import hashlib
+from itertools import islice
+import json
+import math
+import re
+from math import asin, cos, floor, radians, sin, sqrt
+import sqlite3
+import tempfile
+from threading import Lock
+from time import perf_counter, sleep
+from urllib.parse import unquote, urlsplit, urlunsplit
+from uuid import uuid4
+import zlib
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+
+STAC_URL = "https://planetarycomputer.microsoft.com/api/stac/v1"
+COLLECTION = "landsat-c2-l2"
+PROGRESS_LOCK = Lock()
+CATALOG_START = datetime(1982, 8, 22, tzinfo=timezone.utc)  # 官方目录公布的最早影像日期。
+# 平台映射覆盖全部卫星，筛选范围由上面的 MISSIONS_TO_USE 单独控制。
+PLATFORMS = {"landsat-4": "LT04", "landsat-5": "LT05", "landsat-7": "LE07", "landsat-8": "LC08", "landsat-9": "LC09"}
+SENSORS = {"LT04": "TM", "LT05": "TM", "LE07": "ETM", "LC08": "OLI_TIRS", "LC09": "OLI_TIRS"}
+BLOB_HOST = "landsateuwest.blob.core.windows.net"
+TABLE_NAMES = ("observations", "candidate_scenes", "native_pixels", "selection")
+REQUIRED_INPUT = ("record_id", "longitude", "latitude", "date_label")
+PIPELINE_VERSION = 2
+GDAL_CONFIG = {
+    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR", "GDAL_HTTP_CONNECTTIMEOUT": "15",
+    "GDAL_HTTP_TIMEOUT": "45", "GDAL_HTTP_MAX_RETRY": "2", "GDAL_HTTP_RETRY_DELAY": "2",
+}
+
+
+# 由已验证的 MPC 小试代码原样复用时间、标准输出表、QA/SR 与原生像元定位。
+MISSIONS = ("LT04", "LT05", "LE07", "LC08", "LC09")
+SR = tuple(f"SR_B{i}" for i in range(1, 8))
+QA = ("QA_PIXEL", "QA_RADSAT", "SR_CLOUD_QA", "SR_QA_AEROSOL", "SR_ATMOS_OPACITY", "ST_QA")
+ST = ("ST_B6", "ST_B10")
+SAMPLE_BANDS = SR + ST + QA
+RETENTION_SCHEMA_VERSION = 2
+INPUT_VALIDATION_VERSION = 1
+ANOMALY_FIELDS = {"input_file", "input_row", "input_anomaly_reasons", "input_match_skipped"}
+WGS84_LABELS = {"WGS84", "WGS 84", "WGS1984", "WGS 1984", "EPSG:4326", "EPSG:4326 (WGS84)"}
+MISSING = -99999
+INT, FLOAT, TEXT = pa.int64(), pa.float64(), pa.string()
+STAMP = pa.timestamp("us", tz="UTC")
+OBS_EXTRA = [("candidate_count", INT), ("discovery_status", TEXT),
+             ("search_start_utc", STAMP), ("search_end_utc_exclusive", STAMP)]
+PAIR_SCHEMA = pa.schema([
+    ("pair_id", TEXT), ("record_id", TEXT), ("scene_id", TEXT), ("product_id", TEXT),
+    ("asset_id", TEXT), ("spacecraft", TEXT), ("sensor", TEXT), ("tier", TEXT),
+    ("processing_level", TEXT), ("processing_version", TEXT), ("product_generated", TEXT),
+    ("acquisition_utc", STAMP), ("wrs_path", INT), ("wrs_row", INT), ("slc_off_era", pa.bool_()),
+    ("time_basis", TEXT), ("time_diff_hours", FLOAT), ("abs_time_diff_hours", FLOAT),
+    ("earliest_possible_delta_hours", FLOAT), ("latest_possible_delta_hours", FLOAT),
+    ("grid_crs", TEXT), ("grid_transform", pa.list_(FLOAT)), ("bands", pa.list_(TEXT)),
+    ("other_versions", pa.list_(TEXT)), ("image_properties_json", TEXT),
+    ("match_backend", TEXT), ("product_pair_id", TEXT),
+    ("available_bands", pa.list_(TEXT)), ("unaligned_bands", pa.list_(TEXT)),
+])
+PIXEL_SCHEMA = pa.schema([
+    ("pair_id", TEXT), ("pixel_id", TEXT), ("pixel_number", INT), ("col_offset", INT),
+    ("row_offset", INT), ("col", INT), ("row", INT), ("center_x", FLOAT), ("center_y", FLOAT),
+    ("longitude", FLOAT), ("latitude", FLOAT), ("distance_m", FLOAT),
+    *((f"dn_{band.lower()}", INT) for band in SR),
+    *((band.lower(), FLOAT) for band in SR),
+    *((band.lower(), INT) for band in QA),
+    ("qa_flags_json", TEXT), ("mndwi", FLOAT), ("mndwi_status", TEXT),
+    ("missing_sr_bands", pa.list_(TEXT)), ("pixel_status", TEXT),
+    ("product_pixel_id", TEXT),
+    *((f"dn_{band.lower()}", INT) for band in ST),
+    *((f"{band.lower()}_kelvin", FLOAT) for band in ST),
+])
+RULE_SCHEMA = pa.schema([
+    ("pair_id", TEXT), ("rule_id", TEXT), ("mode", TEXT), ("min_mndwi", FLOAT),
+    ("water_rule", TEXT), ("eligible_count", INT), ("selected_pixel_id", TEXT),
+    ("selected_distance_m", FLOAT), ("status", TEXT),
+    ("pixel_checks", pa.list_(pa.struct([
+        ("pixel_id", TEXT), ("quality_pass", pa.bool_()), ("water_pass", pa.bool_()),
+        ("eligible", pa.bool_()), ("reasons", pa.list_(TEXT)),
+    ]))),
+])
+
+
+def progress(stage, message):
+    with PROGRESS_LOCK:
+        print(f"[{datetime.now():%H:%M:%S}] [MPC·{stage}] {message}", flush=True)
+
+
+def json_text(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def stable_id(*parts):
+    return hashlib.sha256(json_text(parts).encode()).hexdigest()[:24]
+
+
+def search_bounds(obs, days):
+    margin = timedelta(days=days)
+    instant = obs["sample_timestamp_utc"]
+    if instant is not None:
+        # GEE filterDate 的结束时刻不包含在范围内。延长 1 毫秒纳入恰好 +10 天等边界。
+        return instant - margin, instant + margin + timedelta(milliseconds=1)
+    day = datetime.combine(date.fromisoformat(obs["date_label"]), time.min, tzinfo=timezone.utc)
+    # 只有当地日期时，先将整日扩为保守 UTC 区间，再向两侧加检索天数。
+    # 此类配对仅记录可能时差区间，精确小时差留空。
+    uncertainty = timedelta(hours=14)
+    return day - uncertainty - margin, day + timedelta(days=1) + uncertainty + margin
+
+
+def make_pairs(observations, found, metadata):
+    pairs = []
+    for obs in observations:
+        by_scene = defaultdict(list)
+        for asset in sorted(set(found[obs["record_id"]])):
+            props = metadata[asset][1]
+            scene_id = props.get("LANDSAT_SCENE_ID") or props["LANDSAT_PRODUCT_ID"]
+            by_scene[scene_id].append(asset)
+        obs["candidate_count"] = sum(map(len, by_scene.values()))
+        obs["discovery_status"] = "candidates_found" if by_scene else "no_candidate_scene"
+        # 每个服务返回的产品资产都生成配对，同一景的其他版本也各自采样。
+        for scene_id, asset in sorted((scene, asset) for scene, assets in by_scene.items() for asset in assets):
+            raw, props, grid, bands = metadata[asset]
+            product_id = props.get("LANDSAT_PRODUCT_ID")
+            product_pair_id = stable_id(obs["record_id"], product_id) if product_id else None
+            acquired = datetime.fromtimestamp(props["system:time_start"] / 1000, tz=timezone.utc)
+            instant = obs["sample_timestamp_utc"]
+            diff = (acquired - instant).total_seconds() / 3600 if instant else None
+            if instant and not (obs["search_start_utc"] <= acquired < obs["search_end_utc_exclusive"]):
+                raise RuntimeError(f"Unexpected scene time for {asset}")
+            # 时差定义为影像获取时间减实测时间。日期不精确时给出可能时差上下界。
+            day_left, day_right = search_bounds(obs, 0)
+            earliest = diff if instant else (acquired - day_right).total_seconds() / 3600
+            latest = diff if instant else (acquired - day_left).total_seconds() / 3600
+            pairs.append({
+                "pair_id": stable_id(obs["record_id"], asset), "record_id": obs["record_id"],
+                "scene_id": scene_id, "product_id": product_id, "asset_id": asset,
+                "spacecraft": props["SPACECRAFT_ID"], "sensor": props.get("SENSOR_ID"),
+                "tier": props.get("COLLECTION_CATEGORY"), "processing_level": props.get("PROCESSING_LEVEL"),
+                "processing_version": props.get("PROCESSING_SOFTWARE_VERSION"),
+                "product_generated": str(props["DATE_PRODUCT_GENERATED"]) if "DATE_PRODUCT_GENERATED" in props else None,
+                "acquisition_utc": acquired, "wrs_path": props.get("WRS_PATH"), "wrs_row": props.get("WRS_ROW"),
+                "slc_off_era": props["SPACECRAFT_ID"] == "LANDSAT_7" and acquired.date() >= date(2003, 6, 1),
+                "time_basis": "explicit_utc_offset" if instant else "calendar_day_unknown_offset",
+                "time_diff_hours": diff, "abs_time_diff_hours": abs(diff) if diff is not None else None,
+                "earliest_possible_delta_hours": earliest, "latest_possible_delta_hours": latest,
+                "grid_crs": grid["crs"], "grid_transform": grid["crs_transform"], "bands": bands,
+                "other_versions": [other for other in by_scene[scene_id] if other != asset],
+                "image_properties_json": json_text(raw), "match_backend": "mpc",
+                "product_pair_id": product_pair_id, "available_bands": list(raw.get("available_bands", bands)),
+                "unaligned_bands": sorted(set(raw.get("available_bands", bands)) - set(bands)),
+            })
+    return pairs
+
+
+def decode_qa(pixels, modern):
+    flags = {}
+    pixel = pixels["qa_pixel"]
+    if pixel is not None:
+        names = ("fill", "dilated_cloud", "cirrus" if modern else "unused_bit_2",
+                 "cloud", "shadow", "snow", "clear", "water")
+        flags.update({name: (pixel >> bit) & 1 for bit, name in enumerate(names)})
+        for bit, name in ((8, "cloud"), (10, "shadow"), (12, "snow")):
+            flags[f"{name}_confidence_code"] = (pixel >> bit) & 3
+        flags["cirrus_confidence_code" if modern else "bits_14_15_code"] = (pixel >> 14) & 3
+    saturation = pixels["qa_radsat"]
+    if saturation is not None:
+        names = {bit: f"band_{bit + 1}_saturated" for bit in range(7)}
+        if modern:
+            names.update({8: "band_9_saturated", 11: "terrain_occlusion"})
+        else:
+            names.update({5: "band_6_low_saturated", 8: "band_6_high_saturated", 9: "dropped_pixel"})
+        flags["radsat"] = {name: (saturation >> bit) & 1 for bit, name in names.items()}
+    cloud = pixels["sr_cloud_qa"]
+    if cloud is not None:
+        flags["sr_cloud"] = {
+            name: (cloud >> bit) & 1 for bit, name in enumerate(
+                ("dark_dense_vegetation", "cloud", "cloud_shadow", "adjacent_cloud", "snow", "water")
+            )
+        }
+    aerosol = pixels["sr_qa_aerosol"]
+    if aerosol is not None:
+        flags["aerosol"] = {
+            "fill": aerosol & 1, "valid_retrieval": (aerosol >> 1) & 1, "water": (aerosol >> 2) & 1,
+            "interpolated": (aerosol >> 5) & 1, "level_code": (aerosol >> 6) & 3,
+        }
+    return flags
+
+
+def pixel_row(props, pair):
+    grid_col, grid_row = props.get("grid_col"), props.get("grid_row")
+    # 核对原生像元中心的逆仿射位置，防止落到相邻格。
+    if grid_col is None or grid_row is None or not (
+        math.isclose(grid_col, props["col"] + 0.5, abs_tol=1e-7, rel_tol=0)
+        and math.isclose(grid_row, props["row"] + 0.5, abs_tol=1e-7, rel_tol=0)
+    ):
+        raise RuntimeError(
+            f"Native grid mismatch for {pair['asset_id']} {props['pair_id']}: "
+            f"received center ({grid_col}, {grid_row}) for pixel ({props['col']}, {props['row']})"
+        )
+    offsets = (props["row_offset"], props["col_offset"])
+    product_pair_id = pair.get("product_pair_id")
+    row = dict(props, pixel_id=stable_id(pair["pair_id"], *offsets),
+               product_pixel_id=stable_id(product_pair_id, *offsets) if product_pair_id else None)
+    for band in SAMPLE_BANDS:
+        value = props.get(band)
+        if value is not None and value != MISSING and int(value) != value:
+            raise ValueError(f"Expected an unscaled integer in {band}")
+        row[("dn_" if band in SR + ST else "") + band.lower()] = (
+            int(value) if value is not None and value != MISSING else None
+        )
+    modern = pair["spacecraft"] in {"LANDSAT_8", "LANDSAT_9"}
+    flags = decode_qa(row, modern)
+    fill = bool(flags.get("fill"))
+    # 保留原始 DN，同时按 Collection 2 Level-2 的比例系数和偏移换算地表反射率。
+    for band in SR:
+        dn = row[f"dn_{band.lower()}"]
+        row[band.lower()] = dn * 0.0000275 - 0.2 if dn is not None and dn > 0 and not fill else None
+    for band in ST:
+        dn = row[f"dn_{band.lower()}"]
+        row[f"{band.lower()}_kelvin"] = dn * 0.00341802 + 149 if dn is not None and dn > 0 else None
+    # MNDWI 使用绿色和 SWIR1 反射率，Landsat 8/9 与 4/5/7 的波段编号不同。
+    # 只要反射率有效就计算 MNDWI，QA 和水体判定在 screen() 单独执行。
+    green, swir = (row["sr_b3"], row["sr_b6"]) if modern else (row["sr_b2"], row["sr_b5"])
+    row["mndwi"] = None
+    if green is None or swir is None:
+        row["mndwi_status"] = "missing_input"
+    elif abs(green + swir) < 1e-8:
+        row["mndwi_status"] = "near_zero_denominator"
+    else:
+        row["mndwi"] = (green - swir) / (green + swir)
+        row["mndwi_status"] = "computed"
+    expected_sr = SR if modern else tuple(band for band in SR if band != "SR_B6")
+    row["missing_sr_bands"] = [band for band in expected_sr if row[band.lower()] is None]
+    row["pixel_status"] = (
+        "dropped_pixel" if flags.get("radsat", {}).get("dropped_pixel") else
+        "fill" if fill else "sr_missing" if row["missing_sr_bands"] else "sampled"
+    )
+    row["qa_flags_json"] = json_text(flags)
+    return row
+
+
+def screen(pair, pixels, min_mndwi, water_rule, neighborhood_size=3, max_distance_m=None):
+    checks = []
+    for pixel in pixels:
+        flags = json.loads(pixel["qa_flags_json"])
+        reasons = []
+        # 先判数据质量：缺值、云及云影、雪、卷云、指定饱和位和地形遮挡等。
+        if pixel["pixel_status"] != "sampled":
+            reasons.append(pixel["pixel_status"])
+        if pixel["qa_pixel"] is None:
+            reasons.append("qa_pixel_missing")
+        if pixel["qa_radsat"] is None:
+            reasons.append("qa_radsat_missing")
+        reasons.extend(name for name in ("cloud", "dilated_cloud", "shadow", "snow", "cirrus") if flags.get(name))
+        if any(value for key, value in flags.get("radsat", {}).items()
+               if key in {f"band_{band[-1]}_saturated" for band in SR} or key == "terrain_occlusion"):
+            reasons.append("saturated_or_terrain_occluded")
+        quality = not reasons
+        # 水体判定独立于数据质量。默认试验组合通过命令传入：and 加阈值 0。
+        mndwi_water = pixel["mndwi"] is not None and min_mndwi is not None and pixel["mndwi"] >= min_mndwi
+        water = bool(flags.get("water")) if water_rule == "qa_water" else mndwi_water
+        if water_rule == "and":
+            water = mndwi_water and bool(flags.get("water"))
+        if water_rule == "or":
+            water = mndwi_water or bool(flags.get("water"))
+        if not water:
+            reasons.append("water_rule_failed")
+        checks.append({"pixel_id": pixel["pixel_id"], "quality_pass": quality, "water_pass": water,
+                       "eligible": quality and water, "reasons": reasons})
+    settings = {"min_mndwi": min_mndwi, "water_rule": water_rule}
+    rule_scope = settings.copy()
+    if neighborhood_size != 3 or max_distance_m is not None:
+        rule_scope.update(neighborhood_size=neighborhood_size, max_distance_m=max_distance_m)
+    rule_id = "pilot-v1-" + stable_id(rule_scope)
+    output = []
+    center_number = (neighborhood_size ** 2 + 1) // 2
+    for mode in ("center", f"nearest_{neighborhood_size}x{neighborhood_size}"):
+        eligible = [pixel for pixel, check in zip(pixels, checks)
+                    if check["eligible"]
+                    and (mode != "center" or pixel["pixel_number"] == center_number)
+                    and (mode == "center" or max_distance_m is None or pixel["distance_m"] <= max_distance_m)]
+        # 优先离实测坐标最近的合格中心，距离相同按格号确定结果。
+        selected = min(eligible, key=lambda pixel: (pixel["distance_m"], pixel["pixel_number"]), default=None)
+        output.append({
+            "pair_id": pair["pair_id"], "rule_id": rule_id, "mode": mode, **settings,
+            "eligible_count": len(eligible), "selected_pixel_id": selected["pixel_id"] if selected else None,
+            "selected_distance_m": selected["distance_m"] if selected else None,
+            "status": "selected" if selected else "no_eligible_pixel", "pixel_checks": checks,
+        })
+    return output
+
+
+def product_prefixes(filenames):
+    suffixes = [f"_{band}.TIF" for band in SR]
+    return {name[:-len(suffix)] for name in filenames for suffix in suffixes if name.upper().endswith(suffix)}
+
+
+def scene_metadata(item):
+    original = item.properties
+    mission = PLATFORMS[original["platform"]]
+    files = {unquote(urlsplit(asset.href).path).rsplit("/", 1)[-1]: asset.href
+             for asset in item.assets.values()}
+    # 依 USGS 文件后缀识别波段。相同 STAC 资产名在不同卫星对应的波段号可能不同。
+    reference = product_prefixes(files)
+    if len(reference) != 1:
+        raise ValueError(f"{item.id}: expected one product with a native surface reflectance grid")
+    product_id, = reference
+    upper_files = {name.upper(): href for name, href in files.items()}
+    bands = {band: upper_files[f"{product_id}_{band}.TIF".upper()] for band in SAMPLE_BANDS
+             if f"{product_id}_{band}.TIF".upper() in upper_files}
+
+    # 产品名中的第二个日期来自 USGS；STAC created 可能表示入库时间。
+    generated = datetime.strptime(product_id.split("_")[4], "%Y%m%d").replace(tzinfo=timezone.utc)
+    properties = {
+        "LANDSAT_SCENE_ID": original.get("landsat:scene_id") or "_".join((mission, *product_id.split("_")[2:4])),
+        "LANDSAT_PRODUCT_ID": product_id, "DATE_PRODUCT_GENERATED": int(generated.timestamp() * 1000),
+        "SPACECRAFT_ID": original["platform"].upper().replace("-", "_"),
+        "SENSOR_ID": SENSORS[mission], "COLLECTION_CATEGORY": original["landsat:collection_category"],
+        "PROCESSING_LEVEL": original.get("landsat:correction") or product_id.split("_")[1],
+        "WRS_PATH": int(original["landsat:wrs_path"]), "WRS_ROW": int(original["landsat:wrs_row"]),
+        "system:time_start": item.datetime.timestamp() * 1000,
+    }
+    raw = {"stac_item_id": item.id, "stac_properties": original, "product_generation_date_precision": "day",
+           "available_bands": list(bands)}
+    return (raw, properties, {"crs": None, "crs_transform": None}, list(bands)), bands
+
+
+def distance_m(lon, lat, pixel_lon, pixel_lat):
+    latitude_a, latitude_b = radians(lat), radians(pixel_lat)
+    half_lon = radians(pixel_lon - lon) / 2
+    h = sin((latitude_b - latitude_a) / 2) ** 2 + cos(latitude_a) * cos(latitude_b) * sin(half_lon) ** 2
+    return 2 * 6371008.8 * asin(sqrt(min(1.0, max(h, 0.0))))
+
+
+def scene_slots(reference, pairs, observations, size):
+    lons = [observations[pair["record_id"]]["longitude"] for pair in pairs]
+    lats = [observations[pair["record_id"]]["latitude"] for pair in pairs]
+    point_x, point_y = transform("EPSG:4326", reference.crs, lons, lats)
+    radius = size // 2
+    offsets = [(row, col) for row in range(-radius, radius + 1) for col in range(-radius, radius + 1)]
+    pair_cells = []
+    centers = {}
+    for x, y in zip(point_x, point_y):
+        row, col = reference.index(x, y)
+        cells = [(row + dr, col + dc) for dr, dc in offsets]
+        pair_cells.append(cells)
+        for r, c in cells:
+            if (r, c) not in centers:
+                centers[(r, c)] = reference.transform * (c + 0.5, r + 0.5)
+    center_x, center_y = zip(*centers.values())
+    center_lons, center_lats = transform(reference.crs, "EPSG:4326", center_x, center_y)
+    centers_lonlat = dict(zip(centers, zip(center_lons, center_lats)))
+    inverse = ~reference.transform
+    offsets_by_pair = {}
+    for pair, lon, lat, cells in zip(pairs, lons, lats, pair_cells):
+        slots = []
+        for index, (cell, (dr, dc)) in enumerate(zip(cells, offsets), 1):
+            y, x = cell
+            cx, cy = centers[cell]
+            pixel_lon, pixel_lat = centers_lonlat[cell]
+            grid_col, grid_row = inverse * (cx, cy)
+            slots.append({
+                "pair_id": pair["pair_id"], "pixel_number": index, "col_offset": dc, "row_offset": dr,
+                "col": x, "row": y, "grid_col": grid_col, "grid_row": grid_row, "center_x": cx, "center_y": cy,
+                "longitude": pixel_lon, "latitude": pixel_lat, "distance_m": distance_m(lon, lat, pixel_lon, pixel_lat),
+            })
+        offsets_by_pair[pair["pair_id"]] = slots
+    return offsets_by_pair, pair_cells, centers
+
+
+def load_backend():
+    """延迟导入遥感依赖，方便直接查看 --help 或合并已有结果。"""
+    global planetary_computer, rasterio, Client, StacApiIO, Item, Retry, shape, Point, prep
+    global MaskFlags, RasterioIOError, transform
+    import planetary_computer
+    import rasterio
+    from pystac import Item
+    from pystac_client import Client
+    from pystac_client.stac_api_io import StacApiIO
+    from rasterio.enums import MaskFlags
+    from rasterio.errors import RasterioIOError
+    from rasterio.warp import transform
+    from shapely.geometry import Point, shape
+    from shapely.prepared import prep
+    from urllib3.util.retry import Retry
+
+
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def save_json(path, data):
+    temp = path.with_name(path.name + ".pending")
+    temp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    temp.replace(path)
+
+
+def parse_instant(value):
+    # 只有可靠且带偏移的采样时刻才用于 UTC 匹配。
+    if isinstance(value, str):
+        if value.endswith("-00:00"):
+            return None
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if isinstance(value, datetime) and value.utcoffset() is not None:
+        try:
+            return value.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+def prepare_observations(table, days, duplicates):
+    optional = ("sample_timestamp_utc", "date_precision", "coordinate_crs", "sample_phase")
+    columns = [*REQUIRED_INPUT, *(name for name in optional if name in table.column_names)]
+    records = table.select(columns).to_pylist()
+    for row in records:
+        reasons = []
+        key = row["record_id"]
+        has_id = isinstance(key, str) and bool(key.strip())
+        if not has_id:
+            reasons.append("invalid_record_id")
+        elif key in duplicates:
+            reasons.append("duplicate_record_id")
+
+        if not all(type(row[name]) in (int, float) and -limit <= row[name] <= limit
+                   for name, limit in (("longitude", 180), ("latitude", 90))):
+            reasons.append("invalid_coordinates")
+        if "coordinate_crs" in row:
+            crs = str(row["coordinate_crs"] or "").strip().upper()
+            if crs not in WGS84_LABELS and not crs.startswith("EPSG:4326 TRANSFORMED FROM "):
+                reasons.append("unverified_coordinate_crs")
+        if "date_precision" in row and row["date_precision"] not in ("day", "hour", "minute", "second"):
+            reasons.append("unverified_day_precision")
+
+        raw_instant = row.get("sample_timestamp_utc")
+        row["sample_timestamp_utc"] = parse_instant(raw_instant)
+        day = row["date_label"]
+        if isinstance(day, date) and not isinstance(day, datetime):
+            day = row["date_label"] = day.isoformat()
+        try:
+            date_ok = isinstance(day, str) and date.fromisoformat(day).isoformat() == day
+        except ValueError:
+            date_ok = False
+        if not date_ok and row["sample_timestamp_utc"] is None:
+            reasons.append("missing_or_invalid_date")
+
+        phase = row.get("sample_phase", "comparison")
+        if phase not in ("diagnostic", "comparison"):
+            reasons.append("invalid_sample_phase")
+        row["input_phase"] = phase if phase in ("diagnostic", "comparison") else "comparison"
+        row.update(candidate_count=0, search_start_utc=None, search_end_utc_exclusive=None)
+        if not reasons:
+            try:
+                row["search_start_utc"], row["search_end_utc_exclusive"] = search_bounds(row, days)
+            except (ValueError, OverflowError):
+                reasons.append("invalid_search_window")
+        row["discovery_status"] = "input_anomaly" if reasons else "no_candidate_scene"
+        # 时刻或日标签可作为另一项缺失时的依据，原值及降级情况仍要留存。
+        if raw_instant not in (None, "") and row["sample_timestamp_utc"] is None:
+            reasons.append("invalid_sample_timestamp_utc")
+        if not date_ok and row["sample_timestamp_utc"] is not None:
+            reasons.append("invalid_date_label_using_utc")
+        row["input_anomaly_reasons"] = reasons
+        row["has_unique_id"] = has_id and key not in duplicates
+    return records
+
+
+def anomalies_table(table, records, path, first_row, indexes):
+    indexes = [i for i in indexes if records[i]["input_anomaly_reasons"]]
+    if not indexes:
+        return None
+    output = table.take(pa.array(indexes, type=INT))
+    annotations = (
+        ("input_file", [path.name] * len(indexes), TEXT),
+        ("input_row", [first_row + i for i in indexes], INT),
+        ("input_anomaly_reasons", [records[i]["input_anomaly_reasons"] for i in indexes], pa.list_(TEXT)),
+        ("input_match_skipped", [records[i]["search_start_utc"] is None for i in indexes], pa.bool_()),
+    )
+    for name, values, dtype in annotations:
+        output = output.append_column(name, pa.array(values, type=dtype))
+    return output
+
+
+def input_plan(source):
+    if not source.exists():
+        raise FileNotFoundError(f"找不到输入 Parquet：{source}")
+    if source.is_dir():
+        paths = sorted(source.glob("*.parquet"))
+        numbered = [(re.fullmatch(r"source-([1-9][0-9]*)\.parquet", path.name), path) for path in paths]
+        files = [path for number, path in sorted(
+            (int(match[1]), path) for match, path in numbered if match and path.is_file()
+        )]
+        errors = [{"file": path.name, "reason": "expected_numbered_parquet"}
+                  for match, path in numbered if not match or not path.is_file()]
+    else:
+        files, errors = [source], []
+    if not files and not errors:
+        raise FileNotFoundError(f"没有找到 Parquet 分片：{source}")
+
+    progress("预检", f"发现 {len(files)} 个输入文件，开始检查结构和哈希。")
+    planned, schema = [], None
+    for number, path in enumerate(files, 1):
+        if number == 1 or number % 100 == 0 or number == len(files):
+            progress("预检", f"检查文件 {number}/{len(files)}：{path.name}")
+        try:
+            digest = file_sha256(path)
+            with closing(pq.ParquetFile(path)) as reader:
+                current = reader.schema_arrow
+                rows = reader.metadata.num_rows
+        except (OSError, pa.ArrowException) as error:
+            errors.append({"file": path.name, "reason": "parquet_open_failed", "detail": str(error)})
+            progress("跳过", f"{path.name} 预检无法读取，原因已记录。")
+            continue
+        detail = {"file": path.name, "sha256": digest, "rows": rows}
+        missing = set(REQUIRED_INPUT) - set(current.names)
+        invalid = set(current.names) & ({name for name, _ in OBS_EXTRA} | ANOMALY_FIELDS)
+        if missing or invalid or (schema is not None and not current.equals(schema)):
+            errors.append({**detail, "reason": "incompatible_schema",
+                           "missing": sorted(missing), "reserved": sorted(invalid)})
+            progress("跳过", f"{path.name} 字段结构不符合输入要求，原因已记录。")
+            continue
+        if rows:
+            schema = current if schema is None else schema
+        planned.append((path, detail))
+    progress("预检", f"文件检查完成，通过 {len(planned)} 个，发现异常 {len(errors)} 个。")
+    return planned, errors
+
+
+def scan_duplicate_ids(planned, errors):
+    # 全部重复项隔离，避免按到达顺序假定其中一个是正确记录。
+    accepted = []
+    with closing(sqlite3.connect("")) as db:
+        db.execute(f"PRAGMA cache_size = {-ID_SCAN_CACHE_MB * 1024}")
+        db.execute("CREATE TABLE ids (id TEXT PRIMARY KEY, repeated INTEGER NOT NULL) WITHOUT ROWID")
+        for number, (path, detail) in enumerate(planned, 1):
+            if number == 1 or number % 100 == 0 or number == len(planned):
+                progress("ID 检查", f"扫描文件 {number}/{len(planned)}：{path.name}")
+            try:
+                with db, closing(pq.ParquetFile(path)) as source:
+                    for batch in source.iter_batches(columns=["record_id"], batch_size=65536):
+                        ids = batch.column(0).to_pylist()
+                        db.executemany(
+                            "INSERT INTO ids VALUES (?, 0) ON CONFLICT(id) DO UPDATE SET repeated=1 WHERE repeated=0",
+                            ((key,) for key in ids if isinstance(key, str) and key.strip()),
+                        )
+            except (OSError, pa.ArrowException) as error:
+                errors.append({**detail, "reason": "record_id_read_failed", "detail": str(error)})
+                progress("跳过", f"{path.name} 的 ID 无法读取，原因已记录。")
+            else:
+                accepted.append((path, detail))
+        duplicates = {key for key, in db.execute("SELECT id FROM ids WHERE repeated=1")}
+    return accepted, duplicates
+
+
+def iter_input_file(path, detail, batch_size, errors, columns=None):
+    first_row = 1
+    try:
+        with closing(pq.ParquetFile(path)) as source:
+            for batch in source.iter_batches(batch_size=batch_size, columns=columns):
+                yield first_row, pa.Table.from_batches([batch])
+                first_row += batch.num_rows
+    except (OSError, pa.ArrowException) as error:
+        errors.append({**detail, "reason": "parquet_read_failed", "first_unread_row": first_row,
+                       "unread_rows": detail["rows"] - first_row + 1, "detail": str(error)})
+        progress("读取失败", f"{path.name} 从第 {first_row} 行起未能读取，原因已记录。")
+
+
+def reuse_or_scan_ids(planned, errors, output):
+    # 仅在输入哈希和顺序一致时复用，百万级续跑无需再扫描全部 ID。
+    path = output / "input_id_scan.json"
+    signature = stable_id(INPUT_VALIDATION_VERSION, [(str(file.resolve()), detail) for file, detail in planned])
+    if path.exists():
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        plan = saved["plan"]
+        if plan["signature"] != signature or stable_id(plan) != saved["signature"]:
+            raise ValueError("输入 ID 预检清单已变化，请使用新的输出目录。")
+        errors.extend(plan["file_errors"])
+        skipped = {entry["file"] for entry in plan["file_errors"]}
+        progress("ID 检查", f"沿用已校验的扫描结果，重复 ID {len(plan['duplicates'])} 个。")
+        return [(file, detail) for file, detail in planned if file.name not in skipped], set(plan["duplicates"])
+    if next(output.glob("*/batch_*/run_manifest.json"), None) is not None:
+        raise ValueError("已有批次缺少对应的输入 ID 预检清单。")
+    start = len(errors)
+    files, duplicates = scan_duplicate_ids(planned, errors)
+    plan = {"signature": signature, "duplicates": sorted(duplicates), "file_errors": errors[start:]}
+    save_json(path, {"plan": plan, "signature": stable_id(plan)})
+    progress("ID 检查", f"扫描完成，可读取 {len(files)} 个文件，重复 ID {len(duplicates)} 个。")
+    return files, duplicates
+
+
+def next_month(first):
+    return (first.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+
+def tile_months(row, width):
+    start, end = row["search_start_utc"], row["search_end_utc_exclusive"]
+    if start is None:
+        return ()
+    # 东、西极限点归入实际存在的末格。跨月或跨年的查询自动读取各月份索引。
+    x = min(int((row["longitude"] + 180) // width), 360 // width - 1)
+    y = min(int((row["latitude"] + 90) // width), 180 // width - 1)
+    month = max(start, CATALOG_START).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    if end <= CATALOG_START:
+        return ()
+    keys = []
+    while month < end:
+        keys.append((x, y, month))
+        month = next_month(month)
+    return tuple(keys)
+
+
+class SceneIndex:
+    """以格网和月份保存完整 STAC 页面。一个条目只有全部翻页成功才提交。"""
+
+    def __init__(self, db, width, max_pages, allow_fetch):
+        self.db, self.width, self.max_pages = db, width, max_pages
+        self.allow_fetch = allow_fetch
+        self.catalog = None
+        self.metrics = Counter()
+        db.execute("CREATE TABLE IF NOT EXISTS index_info (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS tiles (key TEXT PRIMARY KEY, items BLOB NOT NULL)")
+        db.execute("INSERT OR IGNORE INTO index_info VALUES ('id', ?)", (uuid4().hex,))
+        db.commit()
+        self.identity = db.execute("SELECT value FROM index_info WHERE key='id'").fetchone()[0]
+        self.get = lru_cache(maxsize=40)(self.load)
+
+    def fetch(self, address):
+        started = perf_counter()
+        x, y, first = address
+        label = f"格网 ({x}, {y})，{first:%Y-%m}"
+        progress("提交", f"正在请求 MPC 影像目录，{label}。")
+        if self.catalog is None:
+            retries = Retry(total=3, status_forcelist=(429, 500, 502, 503, 504),
+                            allowed_methods=("GET", "POST"), backoff_factor=1,
+                            respect_retry_after_header=True)
+            self.catalog = Client.open(STAC_URL, stac_io=StacApiIO(timeout=45, max_retries=retries))
+        left, bottom = x * self.width - 180, y * self.width - 90
+        bounds = [left, bottom, left + self.width, bottom + self.width]
+        request = self.catalog.search(collections=[COLLECTION], bbox=bounds,
+                                      datetime=(first, next_month(first)), limit=200)
+        items = {}
+        for number, page in enumerate(request.pages_as_dicts(), 1):
+            self.metrics["stac_pages"] += 1
+            if number > self.max_pages:
+                raise RuntimeError(f"STAC 分页超过上限，未缓存分区 {bounds} {first:%Y-%m}。")
+            for item in page["features"]:
+                # 这里只保存未签名的资产链接，签名在读取栅格前临时获取。
+                filenames = []
+                for asset in item.get("assets", {}).values():
+                    href = urlsplit(asset["href"])
+                    asset["href"] = urlunsplit((href.scheme, href.netloc, href.path, "", ""))
+                    filenames.append(unquote(href.path).rsplit("/", 1)[-1])
+                # MPC 的 STAC item.id 可以跨重处理版本保持不变。
+                versions = tuple(sorted(product_prefixes(filenames)))
+                items[item["id"], versions] = item
+            if number % 10 == 0:
+                progress("返回", f"目录查询 {label}，已读取 {number} 页，累计 {len(items)} 个条目。")
+        self.metrics["index_downloaded_partitions"] += 1
+        progress("返回", f"目录查询 {label} 完成，{len(items)} 个条目，耗时 {perf_counter() - started:.1f} 秒。")
+        return list(items.values())
+
+    def load(self, address):
+        x, y, first = address
+        key = f"{PIPELINE_VERSION}/{COLLECTION}/{self.width}/{x}/{y}/{first:%Y-%m}"
+        cached = self.db.execute("SELECT items FROM tiles WHERE key=?", (key,)).fetchone()
+        if cached is None:
+            if not self.allow_fetch:
+                raise ValueError(f"索引缺少分区 {key}，请先运行 --mode index。")
+            items = self.fetch(address)
+            payload = zlib.compress(json_text(items).encode("utf-8"), 4)
+            # 另一进程若已提交同一分区，所有读者使用先提交的快照。
+            self.db.execute("INSERT OR IGNORE INTO tiles VALUES (?, ?)", (key, payload))
+            self.db.commit()
+            cached = self.db.execute("SELECT items FROM tiles WHERE key=?", (key,)).fetchone()
+        else:
+            self.metrics["index_disk_hits"] += 1
+        parsed = []
+        for raw in json.loads(zlib.decompress(cached[0])):
+            if raw["properties"].get("platform") not in PLATFORMS:
+                continue
+            item = Item.from_dict(raw)
+            if item.datetime is None or item.geometry is None:
+                raise ValueError(f"STAC 条目缺少获取时刻或影像范围：{item.id}")
+            versions = product_prefixes(unquote(urlsplit(asset.href).path).rsplit("/", 1)[-1]
+                                        for asset in item.assets.values())
+            version = next(iter(versions)) if len(versions) == 1 else ""
+            asset_id = f"{STAC_URL}/collections/{COLLECTION}/items/{item.id}#{version}"
+            parsed.append((item.datetime, item, prep(shape(item.geometry)), asset_id))
+        parsed.sort(key=lambda value: (value[0], value[1].id))
+        return [value[0] for value in parsed], parsed
+
+
+def find_candidates(index, records, args):
+    found, items, by_query = {}, {}, {}
+    tiers = {"T1", "T2"} if args.include_tier2 else {"T1"}
+    for row in records:
+        start, end = row["search_start_utc"], row["search_end_utc_exclusive"]
+        if start is None:
+            found[row["record_id"]] = []
+            continue
+        lon, lat = row["longitude"], row["latitude"]
+        key = (lon, lat, start, end)
+        if key not in by_query:
+            point = Point(lon, lat)
+            candidates = set()
+            for address in tile_months(row, index.width):
+                instants, scenes = index.get(address)
+                for _, item, footprint, asset_id in scenes[bisect_left(instants, start):bisect_left(instants, end)]:
+                    props = item.properties
+                    if (PLATFORMS[props["platform"]] in args.missions
+                            and props.get("landsat:collection_category") in tiers and footprint.covers(point)):
+                        candidates.add(asset_id)
+                        items[asset_id] = item
+            by_query[key] = sorted(candidates)
+        found[row["record_id"]] = by_query[key]
+    return found, items, len(by_query)
+
+
+class BlockCache:
+    """共享的限量 LRU。缓存未缩放原值和掩码，键与短期 SAS 签名无关。"""
+
+    def __init__(self, megabytes):
+        self.budget = int(megabytes * 1024 * 1024)
+        self.blocks = OrderedDict()
+        self.grids = OrderedDict()
+        self.bytes = 0
+        self.lock = Lock()
+        self.sign_lock = Lock()
+
+    def get(self, key):
+        with self.lock:
+            hit = self.blocks.get(key)
+            if hit is not None:
+                self.blocks.move_to_end(key)
+                return hit[0]
+        return None
+
+    def put(self, key, data):
+        size = data.nbytes + (data.mask.nbytes if np.ma.isMaskedArray(data) else 0)
+        if size > self.budget or not self.budget:
+            return
+        with self.lock:
+            if key in self.blocks:
+                return
+            while self.bytes + size > self.budget:
+                _, (_, removed) = self.blocks.popitem(last=False)
+                self.bytes -= removed
+            self.blocks[key] = data, size
+            self.bytes += size
+
+    def get_grid(self, href):
+        with self.lock:
+            if href in self.grids:
+                self.grids.move_to_end(href)
+                return self.grids[href]
+        return None
+
+    def put_grid(self, href, grid):
+        with self.lock:
+            self.grids[href] = grid
+            self.grids.move_to_end(href)
+            if len(self.grids) > 4096:
+                self.grids.popitem(last=False)
+
+
+@dataclass(frozen=True)
+class BandGrid:
+    crs: object
+    transform: object
+    height: int
+    width: int
+    blocks: tuple[int, int]
+    keep_qa_zero: bool
+
+    def index(self, x, y):
+        # Rasterio 的默认取整口径为 floor，保留相同的原生格定位方式。
+        col, row = (~self.transform) * (x, y)
+        return floor(row), floor(col)
+
+    @property
+    def shape(self):
+        return self.height, self.width
+
+
+@contextmanager
+def open_band(href, cache, metrics):
+    parsed = urlsplit(href)
+    if parsed.scheme != "https" or parsed.hostname != BLOB_HOST:
+        raise ValueError("COG 资产地址不属于 MPC Landsat 数据存储。")
+    before = perf_counter()
+    # 不让多个景同时刷新同一存储容器的 SAS。签名地址仅在本次打开过程使用。
+    with cache.sign_lock:
+        signed = planetary_computer.sign(href)
+    metrics["sign_worker_seconds"] += perf_counter() - before
+    before = perf_counter()
+    with rasterio.open(signed) as source:
+        metrics["cog_opens"] += 1
+        metrics["open_worker_seconds"] += perf_counter() - before
+        yield source
+
+
+def band_grid(stack, href, band, cache, metrics):
+    grid = cache.get_grid(href)
+    if grid is not None:
+        metrics["grid_cache_hits"] += 1
+        return grid, None
+    source = stack.enter_context(open_band(href, cache, metrics))
+    # QA 的零值可能是有效位掩码。只由 nodata=0 产生的掩码按小试口径保留原值。
+    zero_qa = band in QA and source.nodata == 0 and set(source.mask_flag_enums[0]) == {MaskFlags.nodata}
+    grid = BandGrid(source.crs, source.transform, source.height, source.width, source.block_shapes[0], zero_qa)
+    if grid.crs is None:
+        raise ValueError(f"{band} 缺少投影定义。")
+    cache.put_grid(href, grid)
+    return grid, source
+
+
+def read_native_band(stack, source, grid, href, band, cells, values, cache, metrics):
+    block_height, block_width = grid.blocks
+    blocks = defaultdict(list)
+    for row, col in cells:
+        if 0 <= row < grid.height and 0 <= col < grid.width:
+            blocks[row // block_height, col // block_width].append((row, col))
+    for address, needed in blocks.items():
+        key = (href, address)
+        data = cache.get(key)
+        if data is None:
+            if source is None:
+                source = stack.enter_context(open_band(href, cache, metrics))
+            window = source.block_window(1, *address)
+            before = perf_counter()
+            data = source.read(1, window=window, masked=not grid.keep_qa_zero)
+            metrics["read_worker_seconds"] += perf_counter() - before
+            metrics["cog_blocks_read"] += 1
+            metrics["decoded_bytes"] += data.nbytes
+            cache.put(key, data)
+        else:
+            metrics["block_cache_hits"] += 1
+        row0, col0 = address[0] * block_height, address[1] * block_width
+        for row, col in needed:
+            value = data[row - row0, col - col0]
+            if not np.ma.is_masked(value):
+                values[row, col][band] = int(value)
+
+
+def read_scene_once(bands, pairs, observations, size, cache, metrics):
+    with rasterio.Env(**GDAL_CONFIG):
+        values = defaultdict(dict)
+        anchor_band = next(band for band in SR if band in bands)
+        aligned = [anchor_band]
+        with ExitStack() as reference_stack:
+            href = bands[anchor_band]
+            reference, source = band_grid(reference_stack, href, anchor_band, cache, metrics)
+            slots, _, cells = scene_slots(reference, pairs, observations, size)
+            read_native_band(reference_stack, source, reference, href, anchor_band, cells, values, cache, metrics)
+        unaligned = []
+        for band, href in bands.items():
+            if band == anchor_band:
+                continue
+            with ExitStack() as band_stack:
+                grid, source = band_grid(band_stack, href, band, cache, metrics)
+                if (grid.crs, grid.transform) != (reference.crs, reference.transform):
+                    # 继续写出这个配对，并保留异网格波段名单，不重采样像元。
+                    unaligned.append(band)
+                    metrics[f"unaligned_{band.lower()}"] += 1
+                    continue
+                read_native_band(band_stack, source, grid, href, band, cells, values, cache, metrics)
+            aligned.append(band)
+        output = {}
+        for pair in pairs:
+            pair.update(grid_crs=reference.crs.to_string(), grid_transform=list(reference.transform)[:6],
+                        bands=aligned, unaligned_bands=sorted(unaligned))
+            output[pair["pair_id"]] = [pixel_row({**slot, **values[slot["row"], slot["col"]]}, pair)
+                                       for slot in slots[pair["pair_id"]]]
+        return output
+
+
+def read_scene(bands, pairs, observations, size, cache):
+    metrics = Counter()
+    for attempt in range(3):
+        try:
+            return read_scene_once(bands, pairs, observations, size, cache, metrics), metrics
+        except RasterioIOError as error:
+            # 不将潜在含 SAS 的底层异常原文写入日志。整景失败保留为待重跑，避免当成无像元。
+            detail = str(error).lower()
+            retryable = any(mark in detail for mark in ("429", "500", "502", "503", "504", "timeout", "timed out", "connection reset"))
+            if not retryable or attempt == 2:
+                raise RuntimeError(f"{pairs[0]['product_id']} 的 COG 读取失败，当前批次可续跑。") from None
+            metrics["scene_retries"] += 1
+            delay = 2 ** (attempt + 1)
+            progress("重试", f"{pairs[0]['product_id']} 第 {attempt + 1} 次读取失败，{delay} 秒后重试。")
+            sleep(delay)
+
+
+def observations_with_status(table, records):
+    for name, dtype in OBS_EXTRA:
+        table = table.append_column(name, pa.array([row[name] for row in records], type=dtype))
+    return table
+
+
+def publish_batch(path, tables, manifest):
+    progress("写入", f"{path.name} 正在写入并校验 {len(tables)} 张 Parquet 表。")
+    with tempfile.TemporaryDirectory(prefix="pending-", dir=path.parent) as pending:
+        stage = Path(pending)
+        started = perf_counter()
+        for name, table in tables.items():
+            part = stage / f"{name}.parquet"
+            pq.write_table(table, part, compression="zstd")
+            # Windows 上文件仍打开时无法原子发布目录，回读后先关闭文件句柄。
+            with closing(pq.ParquetFile(part)) as check:
+                if check.metadata.num_rows != table.num_rows or not check.schema_arrow.equals(table.schema):
+                    raise RuntimeError(f"{name} 的 Parquet 回读行数或字段不一致。")
+        manifest["write_seconds"] = round(perf_counter() - started, 3)
+        manifest["rows"] = {name: table.num_rows for name, table in tables.items()}
+        manifest["sha256"] = {name: file_sha256(stage / f"{name}.parquet") for name in tables}
+        save_json(stage / "run_manifest.json", manifest)
+        stage.rename(path)
+    progress("写入", f"{path.name} 的 Parquet 已保存。")
+
+
+def extract_scenes(by_scene, assets, by_record, pool, cache, args, label):
+    metrics, pixels = Counter(), {}
+    total = len(by_scene)
+    if not total:
+        return pixels, metrics
+
+    scenes = iter(by_scene)
+
+    def submit(key):
+        return pool.submit(read_scene, assets[key], by_scene[key], by_record, args.size, cache)
+
+    # 空出的线程立即补下一景，待完成的任务始终不超过配置的线程数。
+    pending = {submit(key): key for key in islice(scenes, args.workers)}
+    submitted, finished = len(pending), 0
+    progress("提交", f"{label} 已提交 {submitted}/{total} 个影像产品。")
+    last_progress = perf_counter()
+    while pending:
+        done, _ = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
+        if not done:
+            progress("等待", f"{label} 已完成 {finished}/{total} 个影像产品，仍在等待 {len(pending)} 个请求。")
+            continue
+        for job in done:
+            key = pending.pop(job)
+            product = by_scene[key][0]["product_id"]
+            try:
+                data, details = job.result()
+            except Exception as error:
+                progress("失败", f"{label} 影像 {product} 提取失败（{type(error).__name__}）。")
+                raise
+            pixels.update(data)
+            metrics.update(details)
+            finished += 1
+            next_scene = next(scenes, None)
+            if next_scene is not None:
+                pending[submit(next_scene)] = next_scene
+                submitted += 1
+        now = perf_counter()
+        if finished == len(done) or finished == total or now - last_progress >= 2:
+            progress("提取", f"{label} 已提交 {submitted}/{total}，已完成 {finished}/{total} 个影像产品。")
+            last_progress = now
+    return pixels, metrics
+
+
+def run_batch(table, records, index, pool, cache, args, target, run_id, source, anomalies):
+    started = perf_counter()
+    progress("批次", f"{target.name} 开始，{source['file']} 第 {source['first_row']} 行起，"
+             f"{source['input_rows']} 条输入。")
+    before_metrics = index.metrics.copy()
+    found, items, lookup_count = find_candidates(index, records, args)
+    metadata, assets = {}, {}
+    for key, item in items.items():
+        metadata[key], assets[key] = scene_metadata(item)
+    # 小试的 make_pairs 也会保留无候选观测。缺失坐标/时间的状态另行保留。
+    valid = [row for row in records if row["search_start_utc"] is not None]
+    pairs = make_pairs(valid, found, metadata)
+    discovery_seconds = perf_counter() - started
+    by_scene = defaultdict(list)
+    for pair in pairs:
+        by_scene[pair["asset_id"]].append(pair)
+    progress("候选", f"{target.name} 得到 {len(by_scene)} 个影像产品、{len(pairs)} 个实测–影像配对。")
+    by_record = {row["record_id"]: row for row in records}
+    before = perf_counter()
+    pixels, metrics = extract_scenes(by_scene, assets, by_record, pool, cache, args, target.name)
+    extraction_seconds = perf_counter() - before
+    pair_ids = {pair["pair_id"] for pair in pairs}
+    if len(pair_ids) != len(pairs) or set(pixels) != pair_ids or any(
+        len(rows) != args.size ** 2 or len({pixel["pixel_id"] for pixel in rows}) != args.size ** 2
+        for rows in pixels.values()
+    ):
+        raise RuntimeError("候选配对和原生格位数量不一致。")
+    selected = []
+    if args.water_rule:
+        for pair in pairs:
+            selected.extend(screen(pair, pixels[pair["pair_id"]], args.min_mndwi, args.water_rule,
+                                   args.size, args.max_distance_m))
+    tables = {
+        "observations": observations_with_status(table, records),
+        "candidate_scenes": pa.Table.from_pylist(pairs, schema=PAIR_SCHEMA),
+        "native_pixels": pa.Table.from_pylist([pixel for pair in pairs for pixel in pixels[pair["pair_id"]]], schema=PIXEL_SCHEMA),
+        "selection": pa.Table.from_pylist(selected, schema=RULE_SCHEMA),
+    }
+    if anomalies is not None:
+        tables["input_anomalies"] = anomalies
+    manifest = {
+        "run_id": run_id, "batch": target.name, "backend": "Microsoft Planetary Computer",
+        "source": source,
+        "neighborhood_size": args.size, "lookup_groups": lookup_count, "unique_scenes": len(by_scene),
+        "discovery_status": dict(Counter(row["discovery_status"] for row in records)),
+        "stac_metrics": dict(index.metrics - before_metrics),
+        "raster_metrics": {key: round(value, 3) for key, value in metrics.items()},
+        "discovery_seconds": round(discovery_seconds, 3), "extraction_seconds": round(extraction_seconds, 3),
+        "elapsed_seconds_before_parquet": round(perf_counter() - started, 3),
+    }
+    publish_batch(target, tables, manifest)
+    progress("完成", f"{target.name} 已保存，{len(records)} 条观测，{len(pairs)} 个配对，"
+             f"{tables['native_pixels'].num_rows} 条像元记录，"
+             f"{manifest['rows'].get('input_anomalies', 0)} 条异常，耗时 {perf_counter() - started:.1f} 秒。")
+    return manifest
+
+
+def verify_batch(path, run_id):
+    manifest = json.loads((path / "run_manifest.json").read_text(encoding="utf-8"))
+    files = set(manifest.get("sha256", {}))
+    if (manifest.get("run_id"), manifest.get("batch")) != (run_id, path.name) or files not in (
+        set(TABLE_NAMES), {*TABLE_NAMES, "input_anomalies"},
+    ):
+        raise ValueError(f"批次清单不匹配：{path}")
+    for name in files:
+        if file_sha256(path / f"{name}.parquet") != manifest["sha256"][name]:
+            raise ValueError(f"批次校验和不匹配：{path / name}")
+    return manifest
+
+
+def configure_run(args, source_plan, index):
+    # 工作者数量和缓存大小只影响执行速度，可以在同一输出内修改。科学参数和输入变化必须另开目录。
+    settings = {
+        "version": PIPELINE_VERSION, "index": str(args.index), "index_id": index.identity,
+        "retention_schema": RETENTION_SCHEMA_VERSION,
+        "tile_degrees": INDEX_TILE_DEGREES,
+        "source_files": source_plan, "input_validation": INPUT_VALIDATION_VERSION,
+        "batch_size": args.batch_size, "search_days": args.search_days, "size": args.size,
+        "missions": list(args.missions), "include_tier2": args.include_tier2, "water_rule": args.water_rule,
+        "min_mndwi": args.min_mndwi, "max_distance_m": args.max_distance_m,
+    }
+    run_id = stable_id(settings)
+    marker = args.output / "run.json"
+    if marker.exists():
+        if json.loads(marker.read_text(encoding="utf-8")) != {"run_id": run_id, "settings": settings}:
+            raise ValueError("输入、索引或科学设置有变化，请使用新的输出目录。")
+    else:
+        save_json(marker, {"run_id": run_id, "settings": settings})
+    return run_id
+
+
+def merge_batches(root, run_id, batches_done):
+    output = root / "combined"
+    if output.exists():
+        summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+        if summary["run_id"] != run_id or summary["batches"] != len(batches_done):
+            raise ValueError("已有合并表与本次运行范围不匹配。")
+        for name in summary["sha256"]:
+            if file_sha256(output / f"{name}.parquet") != summary["sha256"][name]:
+                raise ValueError(f"已有合并表校验失败：{name}")
+        return
+    with tempfile.TemporaryDirectory(prefix="merge-", dir=root) as pending:
+        stage = Path(pending)
+        summary = {"run_id": run_id, "batches": len(batches_done), "rows": {}, "sha256": {}}
+        names = list(TABLE_NAMES)
+        if any("input_anomalies" in manifest["rows"] for _, manifest in batches_done):
+            names.append("input_anomalies")
+        for name in names:
+            path = stage / f"{name}.parquet"
+            parts = [folder / f"{name}.parquet" for folder, manifest in batches_done if name in manifest["rows"]]
+            progress("合并", f"正在合并 {name}，共 {len(parts)} 个批次文件。")
+            schema = pq.read_schema(parts[0])
+            with pq.ParquetWriter(path, schema, compression="zstd") as writer:
+                for number, part in enumerate(parts, 1):
+                    with closing(pq.ParquetFile(part)) as source:
+                        for batch in source.iter_batches(batch_size=65536):
+                            writer.write_batch(batch)
+                    if number % 1000 == 0 and number < len(parts):
+                        progress("合并", f"{name} 已读取 {number}/{len(parts)} 个批次文件。")
+            expected = sum(manifest["rows"].get(name, 0) for _, manifest in batches_done)
+            if pq.read_metadata(path).num_rows != expected:
+                raise RuntimeError(f"{name} 合并回读行数不符。")
+            summary["rows"][name] = expected
+            summary["sha256"][name] = file_sha256(path)
+            progress("合并", f"{name} 已校验，{expected} 条记录。")
+        save_json(stage / "summary.json", summary)
+        stage.rename(output)
+
+
+def run(args):
+    if args.input.is_dir() and args.output.is_relative_to(args.input):
+        raise ValueError("输出目录应与输入分片目录分开，避免下次把结果读作输入。")
+    started = perf_counter()
+    progress("启动", f"1 个 Python 进程，最多 {args.workers} 个影像提取线程，模式 {args.mode}。"
+             f"输入 {args.input}，输出 {args.output}。")
+    progress("设置", f"每批 {args.batch_size} 条，原生图块缓存 {args.cache_mb} MiB，"
+             f"额外合并表 {'开启' if args.combine else '关闭'}。")
+    planned, errors = input_plan(args.input)
+    args.output.mkdir(parents=True, exist_ok=True)
+    identity = [{"path": str(path), **detail} for path, detail in planned]
+    source_numbers = {path: i for i, (path, _) in enumerate(planned, 1)}
+    args.index.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(args.index, timeout=30)) as db:
+        index = SceneIndex(db, INDEX_TILE_DEGREES, MAX_INDEX_PAGES, allow_fetch=args.mode != "match")
+        with closing(sqlite3.connect(args.output / "writer.sqlite", timeout=0)) as writer_lock:
+            writer_lock.execute("BEGIN IMMEDIATE")
+            run_id = configure_run(args, identity, index) if args.mode != "index" else stable_id(
+                INPUT_VALIDATION_VERSION, identity, args.search_days, args.batch_size,
+            )
+            accepted, duplicates = reuse_or_scan_ids(planned, errors, args.output)
+            try:
+                process_inputs(args, index, accepted, source_numbers, duplicates, errors, run_id, started)
+            finally:
+                report = "index_input_file_anomalies.json" if args.mode == "index" else "input_file_anomalies.json"
+                save_json(args.output / report, errors)
+
+
+def process_inputs(args, index, accepted, source_numbers, duplicates, errors, run_id, started):
+    folders = args.output / ("index_input_anomalies" if args.mode == "index" else "batches")
+    if args.mode == "index":
+        folders /= run_id
+    folders.mkdir(parents=True, exist_ok=True)
+    completed, visited = [], set()
+    totals, new_counts = Counter(), Counter()
+    total_batches = new_batches = 0
+    cache = BlockCache(args.cache_mb)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for path, detail in accepted:
+            progress("读取", f"文件 {source_numbers[path]}/{len(source_numbers)}："
+                     f"{path.name}，{detail['rows']} 条输入。")
+            for first, original in iter_input_file(path, detail, args.batch_size, errors):
+                table = original
+                if "sample_timestamp_utc" not in table.column_names:
+                    table = table.append_column("sample_timestamp_utc", pa.nulls(table.num_rows, STAMP))
+                number = (first - 1) // args.batch_size + 1
+                name = f"batch_{source_numbers[path]:06d}_{number:06d}" if args.input.is_dir() else f"batch_{number:06d}"
+                target = folders / name
+                locator = {**detail, "first_row": first, "input_rows": table.num_rows}
+                if target.exists() and args.mode != "index":
+                    manifest = verify_batch(target, run_id)
+                    if manifest.get("source") != locator:
+                        raise ValueError(f"批次输入位置不一致：{target}")
+                    progress("续跑", f"{target.name} 校验通过，沿用已有结果。")
+                else:
+                    records = prepare_observations(table, args.search_days, duplicates)
+                    anomalies = anomalies_table(original, records, path, first, range(len(records)))
+                    if args.mode == "index":
+                        if anomalies is not None and not target.exists():
+                            publish_batch(target, {"input_anomalies": anomalies},
+                                          {"run_id": run_id, "batch": target.name, "source": locator})
+                        for row in records:
+                            for address in tile_months(row, index.width):
+                                if address not in visited:
+                                    index.get(address)
+                                    visited.add(address)
+                        continue
+                    keep = [i for i, row in enumerate(records) if row["has_unique_id"]]
+                    kept_table = table.take(pa.array(keep, type=INT))
+                    manifest = run_batch(kept_table, [records[i] for i in keep], index, pool, cache, args, target,
+                                         run_id, locator, anomalies)
+                    new_batches += 1
+                    new_counts.update(manifest["rows"])
+                total_batches += 1
+                totals.update(manifest["rows"])
+                if args.combine:
+                    completed.append((target, manifest))
+    if args.mode == "index":
+        print(f"索引完成：{len(visited)} 个格网月份，{dict(index.metrics)}", flush=True)
+        return
+    deferred = {"parquet_read_failed", "record_id_read_failed"}
+    if args.combine and completed and not any(e["reason"] in deferred for e in errors):
+        merge_batches(args.output, run_id, completed)
+    save_json(args.output / "run_summary.json", {
+        "run_id": run_id, "total_batches": total_batches, "rows": dict(totals),
+        "new_batches_this_invocation": new_batches, "new_rows": dict(new_counts),
+        "input_file_anomalies": len(errors), "wall_seconds": round(perf_counter() - started, 3),
+    })
+    print(f"处理完成：{total_batches} 批，{dict(totals)}，异常文件 {len(errors)} 个", flush=True)
+
+
+def main():
+    root = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--mode", choices=("all", "index", "match"), default="all",
+                        help="all 建索引并提取；index 只建索引；match 用已有索引提取")
+    parser.add_argument("--input", type=Path, default=root / INPUT_PARQUET)
+    parser.add_argument("--output", type=Path, default=root / OUTPUT_DIR)
+    parser.add_argument("--index", type=Path, default=root / INDEX_FILE)
+    parser.add_argument("--search-days", type=int, default=SEARCH_DAYS)
+    parser.add_argument("--size", type=int, choices=(3, 5), default=NEIGHBORHOOD)
+    parser.add_argument("--missions", nargs="+", choices=MISSIONS, default=MISSIONS_TO_USE)
+    parser.add_argument("--include-tier2", action=argparse.BooleanOptionalAction, default=INCLUDE_TIER2)
+    parser.add_argument("--water-rule", choices=("qa_water", "mndwi", "and", "or"), default=WATER_RULE)
+    parser.add_argument("--min-mndwi", type=float, default=MIN_MNDWI)
+    parser.add_argument("--max-distance-m", type=float, default=MAX_DISTANCE_M)
+    parser.add_argument("--workers", type=int, default=SCENE_WORKERS)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--cache-mb", type=int, default=CACHE_MB)
+    parser.add_argument("--combine", action=argparse.BooleanOptionalAction, default=COMBINE_TABLES)
+    args = parser.parse_args()
+    args.input, args.output, args.index = (path.resolve() for path in (args.input, args.output, args.index))
+    if (args.search_days < 0 or args.batch_size < 1 or args.workers < 1 or args.cache_mb < 0
+            or args.size not in (3, 5) or INDEX_TILE_DEGREES <= 0 or 180 % INDEX_TILE_DEGREES
+            or MAX_INDEX_PAGES < 1 or not set(args.missions) <= set(MISSIONS)):
+        parser.error("时间窗、邻域、批大小、并发、传感器或索引分区设置不合法。")
+    uses_mndwi = args.water_rule in {"mndwi", "and", "or"}
+    if (uses_mndwi != (args.min_mndwi is not None)
+            or uses_mndwi and not math.isfinite(args.min_mndwi)):
+        parser.error("使用 MNDWI 的规则必须指定有限阈值，其他规则请留空。")
+    if args.max_distance_m is not None and (
+            not args.water_rule or not math.isfinite(args.max_distance_m) or args.max_distance_m < 0):
+        parser.error("最大距离须为有限非负数，并与选格规则同时使用。")
+    try:
+        load_backend()
+    except ModuleNotFoundError as error:
+        parser.exit(2, f"缺少依赖 {error.name}，请按文件开头的安装命令准备环境。\n")
+    started = perf_counter()
+    run(args)
+    print(f"本次运行墙钟时间：{perf_counter() - started:.2f} 秒", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+''')
+
+# ===== Embedded module: landsat_mpc_scene_reuse =====
+_load_embedded_module('landsat_mpc_scene_reuse', r'''"""MPC Landsat 水质匹配的跨批复用版。
+
+把本文件和 landsat_mpc_pipeline.py 放在同一目录，沿用原来的 Python 依赖。
+默认匹配 hourly_tables_20261202/requests/ph_alk/，按编号读取请求分片。
+小时分组使用当地钟点。请求没有 UTC 采样时刻，按保守的日级 ±10 天窗口提取候选。
+ph_alk/observations/ 保留原始观测。将其二进制 match_request_id 转为小写十六进制，
+即可关联匹配结果的 record_id。最终窗口判断应在关联后使用原始观测的可信时刻。
+少量试跑时，用 --input 和 --output 指定独立的样本及结果目录。
+
+--mode all   补充缺失的影像目录分区，随后提取像元
+--mode index 只建本地 SQLite 影像目录
+--mode match 用已有目录匹配，仍按需在线读取 COG 图块
+
+每景提取完成后，实际请求过的原生像元和原始波段值写入 SQLite。
+任一波段发生远程读取错误时跳过整景，继续处理其他影像。
+输出目录的 failed_scenes.jsonl 记录失败原因和受影响的原始配对，供核查和补取。
+同一运行续跑时沿用已记录的跳过决定。
+恢复时沿用同一输入、科学参数、输出目录和像元缓存。调整读取线程、
+内存缓存或每组批数可直接续跑。变更单批条数会改变输出批次边界。
+"""
+
+from pathlib import Path
+
+# 相对路径以本脚本所在目录为基准。优先在这里设置输入和输出。
+INPUT_PARQUET = Path("hourly_tables_20261202") / "requests" / "ph_alk"
+OUTPUT_DIR = Path("mpc_result_hourly_ph_alk_3x3")
+INDEX_FILE = Path("mpc_landsat_catalog.sqlite")
+PIXEL_CACHE = None  # None 使用输出目录下的 native_pixel_cache.sqlite。
+SEARCH_DAYS = 10
+BATCH_SIZE = 2048  # 每批请求数。一个请求可关联多条原始观测。
+GROUP_BATCHES = 2   # 汇集相邻批次，按同一影像集中读取。
+SCENE_WORKERS = 12
+BLOCK_CACHE_MIB = 8192
+NEIGHBORHOOD = 3
+
+import argparse
+from collections import Counter, defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from hashlib import sha256
+from itertools import islice
+import json
+import math
+from os import fsync
+import re
+import sqlite3
+from threading import Lock
+from time import perf_counter
+import zlib
+
+import pyarrow as pa
+from requests.exceptions import RequestException
+
+import landsat_mpc_pipeline as mpc
+
+
+CACHE_VERSION = 1
+FAILED_SCENES_FILE = "failed_scenes.jsonl"
+
+
+class SceneAssetReadError(Exception):
+    def __init__(self, band, operation, error):
+        message = re.sub(r"""(https?://[^\s?'"<>]+)\?[^\s'"<>]+""", r"\1?[redacted]", str(error), flags=re.I)
+        message = re.sub(r"(?i)\b(sig|se|st|sp|sv|sr|ss|srt|skoid|sktid|skt|ske|sks|skv)=[^\s&]+",
+                         r"\1=[redacted]", message)
+        self.record = {"band": band, "operation": operation, "type": type(error).__name__,
+                       "message": message[:1600]}
+        response = getattr(error, "response", None)
+        http_code = re.search(r"\bHTTP(?: response| error| status)?(?: code)?\s*[:=]?\s*(\d{3})\b", message, re.I)
+        if response is not None:
+            self.record["http_status"] = response.status_code
+        elif http_code:
+            self.record["http_status"] = int(http_code[1])
+        super().__init__(message[:1600])
+
+
+@contextmanager
+def read_asset(band, operation):
+    try:
+        yield
+    except (mpc.RasterioIOError, RequestException, TimeoutError, ConnectionError) as error:
+        raise SceneAssetReadError(band, operation, error) from None
+
+
+class FailedSceneLog:
+    """批次协调线程在发布 Parquet 之前记录整景跳过。"""
+
+    def __init__(self, path, run_id):
+        self.path = path
+        self.run_id = run_id
+        self.errors = {}
+        self.recorded = set()
+        with path.open("a+b") as stream:
+            stream.seek(0)
+            while line := stream.readline():
+                if not line.endswith(b"\n"):
+                    # 重启后丢弃断电或强制终止留下的半行。
+                    stream.truncate(stream.tell() - len(line))
+                    stream.flush()
+                    fsync(stream.fileno())
+                    break
+                entry = json.loads(line)
+                if entry["run_id"] != run_id:
+                    raise ValueError(f"{path} 的运行编号与当前结果目录不一致。")
+                self.errors.setdefault(entry["scene_key"], entry["error"])
+                self.recorded.add((entry["scene_key"], entry["batch"]))
+
+    def record(self, key, batch, pairs, error):
+        marker = (key, batch)
+        if marker in self.recorded:
+            return
+        entry = {"time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"), "run_id": self.run_id,
+                 "batch": batch, "scene_key": key, "product_id": pairs[0]["product_id"],
+                 "asset_id": pairs[0]["asset_id"], "error": error,
+                 "pairs": [{"record_id": pair["record_id"], "pair_id": pair["pair_id"]} for pair in pairs]}
+        with self.path.open("ab") as stream:
+            stream.write((mpc.json_text(entry) + "\n").encode("utf-8"))
+            stream.flush()
+            fsync(stream.fileno())
+        self.errors[key] = error
+        self.recorded.add(marker)
+
+
+def pack_grid(grid):
+    return [grid.crs.to_wkt(), list(grid.transform)[:6], grid.height, grid.width,
+            list(grid.blocks), grid.keep_qa_zero]
+
+
+def unpack_grid(info):
+    wkt, transform, height, width, blocks, keep_qa_zero = info
+    return mpc.BandGrid(mpc.rasterio.crs.CRS.from_wkt(wkt), mpc.rasterio.Affine(*transform),
+                        height, width, tuple(blocks), keep_qa_zero)
+
+
+def group_cells(cells, grid):
+    """按参考波段的原生图块整理稀疏格位，包含应保留的边缘空格。"""
+    height, width = grid.blocks
+    chunks = defaultdict(dict)
+    for row, col in cells:
+        chunks[row // height, col // width][f"{row},{col}"] = (row, col)
+    return chunks
+
+
+class PixelCache:
+    """以影像版本和原生图块为键保存稀疏原值，每景在一个事务内提交。"""
+
+    def __init__(self, db):
+        self.db = db
+        self.lock = Lock()
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA synchronous = FULL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS scene_grids (
+                scene_key TEXT PRIMARY KEY, grids TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS scene_cells (
+                scene_key TEXT NOT NULL, block_row INTEGER NOT NULL, block_col INTEGER NOT NULL,
+                cells BLOB NOT NULL,
+                PRIMARY KEY (scene_key, block_row, block_col)
+            ) WITHOUT ROWID;
+        """)
+
+    def grids(self, scene_key):
+        with self.lock:
+            hit = self.db.execute("SELECT grids FROM scene_grids WHERE scene_key=?", (scene_key,)).fetchone()
+        return {band: unpack_grid(info) for band, info in json.loads(hit[0]).items()} if hit else {}
+
+    def load_cells(self, scene_key, cells, grid):
+        values = {}
+        for address, wanted in group_cells(cells, grid).items():
+            with self.lock:
+                hit = self.db.execute(
+                    "SELECT cells FROM scene_cells WHERE scene_key=? AND block_row=? AND block_col=?",
+                    (scene_key, *address),
+                ).fetchone()
+            if hit:
+                cached = json.loads(zlib.decompress(hit[0]))
+                # 空字典表示已确认的空像元；键不存在才需要重新提取。
+                values.update({cell: cached[key] for key, cell in wanted.items() if key in cached})
+        return values
+
+    def save_scene(self, scene_key, grids, grid, values):
+        packed = mpc.json_text({band: pack_grid(info) for band, info in grids.items()})
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("INSERT OR IGNORE INTO scene_grids VALUES (?, ?)", (scene_key, packed))
+            current = self.db.execute("SELECT grids FROM scene_grids WHERE scene_key=?", (scene_key,)).fetchone()
+            if json.loads(current[0]) != json.loads(packed):
+                raise RuntimeError("原生网格与缓存冲突，请使用新的像元缓存文件。")
+            for address, wanted in group_cells(values, grid).items():
+                key = (scene_key, *address)
+                hit = self.db.execute(
+                    "SELECT cells FROM scene_cells WHERE scene_key=? AND block_row=? AND block_col=?", key,
+                ).fetchone()
+                previous = json.loads(zlib.decompress(hit[0])) if hit else {}
+                for label, cell in wanted.items():
+                    if label in previous and previous[label] != values[cell]:
+                        raise RuntimeError("同版本像元值与缓存冲突，请核查影像后使用新缓存文件。")
+                    previous[label] = values[cell]
+                payload = zlib.compress(mpc.json_text(previous).encode("utf-8"), level=3)
+                self.db.execute(
+                    "INSERT INTO scene_cells VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(scene_key, block_row, block_col) DO UPDATE SET cells=excluded.cells",
+                    (*key, payload),
+                )
+
+
+def scene_key(pair, bands):
+    identity = [CACHE_VERSION, mpc.RETENTION_SCHEMA_VERSION, pair["asset_id"], pair["product_id"],
+                pair["product_generated"], pair["processing_version"], pair["image_properties_json"], bands]
+    return sha256(mpc.json_text(identity).encode("utf-8")).hexdigest()
+
+
+def read_cached_scene(key, bands, pairs, records, args, block_cache, pixel_cache, metrics):
+    anchor = next(band for band in mpc.SR if band in bands)
+    grids = pixel_cache.grids(key)
+    known_grid = bool(grids)
+    new_values = defaultdict(dict)
+    with mpc.rasterio.Env(**{**mpc.GDAL_CONFIG, "GDAL_HTTP_MAX_RETRY": "0"}):
+        with ExitStack() as stack:
+            if known_grid:
+                reference, reader = grids[anchor], None
+            else:
+                with read_asset(anchor, "open"):
+                    reference, reader = mpc.band_grid(stack, bands[anchor], anchor, block_cache, metrics)
+                grids[anchor] = reference
+            slots, _, centers = mpc.scene_slots(reference, pairs, records, args.size)
+            cached = pixel_cache.load_cells(key, centers, reference) if known_grid else {}
+            missing = [cell for cell in centers if cell not in cached]
+            metrics["pixel_cache_hits"] += len(cached)
+            if missing:
+                with read_asset(anchor, "read"):
+                    mpc.read_native_band(stack, reader, reference, bands[anchor], anchor, missing,
+                                         new_values, block_cache, metrics)
+
+        if missing:
+            for band, href in bands.items():
+                if band == anchor:
+                    continue
+                with ExitStack() as stack:
+                    if known_grid:
+                        grid, reader = grids.get(band), None
+                    else:
+                        with read_asset(band, "open"):
+                            grid, reader = mpc.band_grid(stack, href, band, block_cache, metrics)
+                    if grid is None or (grid.crs, grid.transform) != (reference.crs, reference.transform):
+                        metrics[f"unaligned_{band.lower()}"] += 1
+                        continue
+                    grids[band] = grid
+                    with read_asset(band, "read"):
+                        mpc.read_native_band(stack, reader, grid, href, band, missing, new_values,
+                                             block_cache, metrics)
+            newly_read = {cell: new_values[cell] for cell in missing}
+            pixel_cache.save_scene(key, grids, reference, newly_read)
+            cached.update(newly_read)
+            metrics["pixel_cache_new_cells"] += len(missing)
+            metrics["pixel_cache_scene_commits"] += 1
+        else:
+            metrics["pixel_cache_full_scene_hits"] += 1
+
+    aligned = [anchor] + [band for band in bands if band != anchor and band in grids]
+    unaligned = sorted(set(bands) - set(grids))
+    output = {}
+    for pair in pairs:
+        pair.update(grid_crs=reference.crs.to_string(), grid_transform=list(reference.transform)[:6],
+                    bands=aligned, unaligned_bands=unaligned)
+        output[pair["pair_id"]] = [
+            mpc.pixel_row({**slot, **cached[slot["row"], slot["col"]]}, pair)
+            for slot in slots[pair["pair_id"]]
+        ]
+    return output
+
+
+def read_scene(key, job, records, args, block_cache, pixel_cache, prior_failure):
+    metrics = Counter()
+    if prior_failure is not None:
+        metrics["scene_failure_cache_hits"] += 1
+        return None, metrics, prior_failure
+    try:
+        pixels = read_cached_scene(key, job.bands, job.pairs, records, args, block_cache, pixel_cache, metrics)
+    except SceneAssetReadError as error:
+        return None, metrics, error.record
+    return pixels, metrics, None
+
+
+@dataclass
+class Batch:
+    target: Path
+    table: pa.Table
+    records: list
+    pairs: list
+    assets: dict
+    anomalies: pa.Table | None
+    manifest: dict
+    started: float
+    pending: int = 0
+    pixels: dict = field(default_factory=dict)
+    skipped_pair_ids: set = field(default_factory=set)
+    metrics: Counter = field(default_factory=Counter)
+
+
+@dataclass
+class SceneJob:
+    bands: dict
+    pairs: list = field(default_factory=list)
+    batches: list = field(default_factory=list)
+
+
+def plan_batch(original, args, index, duplicates, target, locator, run_id):
+    started = perf_counter()
+    mpc.progress("批次", f"{target.name} 从 {locator['file']} 第 {locator['first_row']} 行开始计划。")
+    table = original
+    if "sample_timestamp_utc" not in table.column_names:
+        table = table.append_column("sample_timestamp_utc", pa.nulls(table.num_rows, mpc.STAMP))
+    rows = mpc.prepare_observations(table, args.search_days, duplicates)
+    anomalies = mpc.anomalies_table(original, rows, Path(locator["file"]), locator["first_row"], range(len(rows)))
+    keep = [i for i, row in enumerate(rows) if row["has_unique_id"]]
+    table = table.take(pa.array(keep, type=mpc.INT))
+    records = [rows[i] for i in keep]
+    index_before = index.metrics.copy()
+    found, items, lookups = mpc.find_candidates(index, records, args)
+    metadata, assets = {}, {}
+    for key, item in items.items():
+        metadata[key], assets[key] = mpc.scene_metadata(item)
+    valid = [row for row in records if row["search_start_utc"] is not None]
+    pairs = mpc.make_pairs(valid, found, metadata)
+    manifest = {
+        "run_id": run_id, "batch": target.name, "backend": "Microsoft Planetary Computer",
+        "extractor": "scene_reuse", "source": locator, "neighborhood_size": args.size,
+        "lookup_groups": lookups, "stac_metrics": dict(index.metrics - index_before),
+        "discovery_status": dict(Counter(row["discovery_status"] for row in records)),
+        "discovery_seconds": round(perf_counter() - started, 3),
+    }
+    mpc.progress("候选", f"{target.name} 得到 {len(assets)} 个影像产品、{len(pairs)} 个实测–影像配对。")
+    return Batch(target, table, records, pairs, assets, anomalies, manifest, started)
+
+
+def publish(batch, args):
+    pairs = [pair for pair in batch.pairs if pair["pair_id"] not in batch.skipped_pair_ids]
+    pair_ids = {pair["pair_id"] for pair in pairs}
+    if len(pair_ids) != len(pairs) or set(batch.pixels) != pair_ids or any(
+        [pixel["pixel_number"] for pixel in rows] != list(range(1, args.size ** 2 + 1))
+        or len({pixel["pixel_id"] for pixel in rows}) != args.size ** 2
+        for rows in batch.pixels.values()
+    ):
+        raise RuntimeError(f"{batch.target.name} 的配对与原生像元未能对账。")
+    selected = []
+    if args.water_rule:
+        for pair in pairs:
+            selected.extend(mpc.screen(pair, batch.pixels[pair["pair_id"]], args.min_mndwi,
+                                       args.water_rule, args.size, args.max_distance_m))
+    tables = {
+        "observations": mpc.observations_with_status(batch.table, batch.records),
+        "candidate_scenes": pa.Table.from_pylist(pairs, schema=mpc.PAIR_SCHEMA),
+        "native_pixels": pa.Table.from_pylist(
+            [pixel for pair in pairs for pixel in batch.pixels[pair["pair_id"]]], schema=mpc.PIXEL_SCHEMA,
+        ),
+        "selection": pa.Table.from_pylist(selected, schema=mpc.RULE_SCHEMA),
+    }
+    if batch.anomalies is not None:
+        tables["input_anomalies"] = batch.anomalies
+    batch.manifest.update(
+        discovered_pairs=len(batch.pairs),
+        skipped_pairs=len(batch.skipped_pair_ids),
+        elapsed_seconds_before_parquet=round(perf_counter() - batch.started, 3),
+        raster_metrics={key: round(val, 3) for key, val in batch.metrics.items()},
+    )
+    mpc.publish_batch(batch.target, tables, batch.manifest)
+    mpc.progress("完成", f"{batch.target.name} 已保存，{len(batch.records)} 条观测，"
+                 f"{len(pairs)} 个配对，{tables['native_pixels'].num_rows} 条像元记录，"
+                 f"跳过 {len(batch.skipped_pair_ids)} 个配对。")
+    batch.pixels.clear()
+    return batch.target, batch.manifest
+
+
+def extract_group(batches, pool, args, block_cache, pixel_cache, failure_log):
+    records = {row["record_id"]: row for batch in batches for row in batch.records}
+    jobs = {}
+    for batch in batches:
+        grouped = defaultdict(list)
+        for pair in batch.pairs:
+            grouped[pair["asset_id"]].append(pair)
+        for asset, pairs in grouped.items():
+            bands = batch.assets[asset]
+            key = scene_key(pairs[0], bands)
+            if key not in jobs:
+                jobs[key] = SceneJob(bands)
+            job = jobs[key]
+            job.pairs.extend(pairs)
+            job.batches.append((batch, tuple(pair["pair_id"] for pair in pairs)))
+            batch.pending += 1
+        batch.manifest["unique_scenes"] = batch.pending
+        if batch.pending == 0:
+            batch.manifest["extraction_seconds"] = 0.0
+
+    started = perf_counter()
+    order = deque(batches)
+
+    def ready_batches():
+        while order and order[0].pending == 0:
+            yield publish(order.popleft(), args)
+
+    yield from ready_batches()
+    total_jobs = len(jobs)
+    waiting = iter(tuple(jobs))
+
+    def submit(key):
+        return pool.submit(read_scene, key, jobs[key], records, args, block_cache, pixel_cache,
+                           failure_log.errors.get(key))
+
+    pending = {submit(key): key for key in islice(waiting, args.workers)}
+    finished, skipped, submitted = 0, 0, len(pending)
+    last_progress = started
+    if pending:
+        mpc.progress("提交", f"{len(batches)} 批合计 {total_jobs} 景读取任务，已提交 {submitted} 景。")
+    while pending:
+        done, _ = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
+        if not done:
+            mpc.progress("等待", f"本组已处理 {finished}/{total_jobs} 景，其中跳过 {skipped} 景，"
+                         f"仍在等待 {len(pending)} 景。")
+            continue
+        for future in done:
+            key = pending.pop(future)
+            job = jobs.pop(key)
+            try:
+                pixels, metrics, failure = future.result()
+            except Exception:
+                mpc.progress("失败", f"{job.pairs[0]['product_id']} 提取中断，其他已完成的景可以续跑。")
+                raise
+            if failure is not None:
+                pairs_by_id = {pair["pair_id"]: pair for pair in job.pairs}
+                skipped += 1
+            for position, (batch, pair_ids) in enumerate(job.batches):
+                if failure is None:
+                    batch.pixels.update({pair_id: pixels[pair_id] for pair_id in pair_ids})
+                else:
+                    failure_log.record(key, batch.target.name, [pairs_by_id[pair_id] for pair_id in pair_ids], failure)
+                    batch.skipped_pair_ids.update(pair_ids)
+                    batch.metrics["scenes_skipped_in_batch"] += 1
+                batch.pending -= 1
+                if batch.pending == 0:
+                    # 从组内开始调度到本批最后一景返回，包含该批的组内等待。
+                    batch.manifest["extraction_seconds"] = round(perf_counter() - started, 3)
+                # 多批共同使用的读取量只记入第一个使用该景的批次。
+                if position == 0:
+                    batch.metrics.update(metrics)
+                    if not metrics.get("scene_failure_cache_hits"):
+                        batch.metrics["scene_tasks_executed"] += 1
+                else:
+                    batch.metrics["scenes_reused_from_group"] += 1
+            if failure is not None:
+                mpc.progress("跳过", f"{job.pairs[0]['product_id']} 的 {failure['band']} {failure['operation']} 失败，"
+                             f"已记录 {len(job.pairs)} 个配对到 {FAILED_SCENES_FILE}。")
+            finished += 1
+            next_key = next(waiting, None)
+            if next_key is not None:
+                pending[submit(next_key)] = next_key
+                submitted += 1
+        now = perf_counter()
+        if finished == len(done) or finished == total_jobs or now - last_progress >= 2:
+            mpc.progress("提取", f"本组已提交 {submitted}/{total_jobs} 景，"
+                         f"已处理 {finished}/{total_jobs} 景，其中跳过 {skipped} 景。")
+            last_progress = now
+        yield from ready_batches()
+
+
+def process_inputs(args, index, accepted, source_numbers, duplicates, errors, run_id, pixel_cache, failure_log, started):
+    folders = args.output / "batches"
+    folders.mkdir(parents=True, exist_ok=True)
+    completed = []
+    totals, new_rows, raster_totals = Counter(), Counter(), Counter()
+    total_batches = new_batches = skipped_pairs = 0
+    group = []
+    block_cache = mpc.BlockCache(args.cache_mb)
+
+    def account(target, manifest, fresh):
+        nonlocal total_batches, new_batches, skipped_pairs
+        total_batches += 1
+        totals.update(manifest["rows"])
+        skipped_pairs += manifest.get("skipped_pairs", 0)
+        if fresh:
+            new_batches += 1
+            new_rows.update(manifest["rows"])
+            raster_totals.update(manifest["raster_metrics"])
+        if args.combine:
+            completed.append((target, manifest))
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for path, detail in accepted:
+            file_number = source_numbers[path]
+            mpc.progress("读取", f"文件 {file_number}/{len(source_numbers)}：{path.name}，{detail['rows']} 条。")
+            for first, original in mpc.iter_input_file(path, detail, args.batch_size, errors):
+                number = (first - 1) // args.batch_size + 1
+                name = f"batch_{file_number:06d}_{number:06d}" if args.input.is_dir() else f"batch_{number:06d}"
+                target = folders / name
+                locator = {**detail, "first_row": first, "input_rows": original.num_rows}
+                if target.exists():
+                    manifest = mpc.verify_batch(target, run_id)
+                    if manifest.get("source") != locator:
+                        raise ValueError(f"批次输入位置不一致：{target}")
+                    account(target, manifest, False)
+                    mpc.progress("续跑", f"{name} 校验通过，沿用已有结果。")
+                else:
+                    group.append(plan_batch(original, args, index, duplicates, target, locator, run_id))
+                    if len(group) == args.group_batches:
+                        for folder, manifest in extract_group(group, pool, args, block_cache, pixel_cache, failure_log):
+                            account(folder, manifest, True)
+                        group.clear()
+        if group:
+            for folder, manifest in extract_group(group, pool, args, block_cache, pixel_cache, failure_log):
+                account(folder, manifest, True)
+
+    deferred = {"parquet_read_failed", "record_id_read_failed"}
+    if args.combine and completed and not any(error["reason"] in deferred for error in errors):
+        # 续跑批次可能先被计入；合并时仍按原始输入分片与批次编号输出。
+        mpc.merge_batches(args.output, run_id, sorted(completed, key=lambda entry: entry[0].name))
+    mpc.save_json(args.output / "run_summary.json", {
+        "run_id": run_id, "total_batches": total_batches, "rows": dict(totals),
+        "new_batches_this_invocation": new_batches, "new_rows": dict(new_rows),
+        "raster_metrics_this_invocation": dict(raster_totals),
+        "failed_scenes_log": failure_log.path.name, "failed_scenes": len(failure_log.errors),
+        "skipped_pairs": skipped_pairs,
+        "input_file_anomalies": len(errors), "wall_seconds": round(perf_counter() - started, 3),
+    })
+    mpc.progress("完成", f"处理完成 {total_batches} 批，新写入 {new_batches} 批。结果在 {args.output}。")
+
+
+def run(args):
+    if args.mode == "index":
+        mpc.run(args)
+        return
+    started = perf_counter()
+    mpc.progress("启动", f"跨批复用版，{args.group_batches} 批一组，最多 {args.workers} 景并发。"
+                 f"输入 {args.input}，输出 {args.output}。")
+    mpc.progress("缓存", f"影像目录 {args.index}；原生像元 {args.pixel_cache}。")
+    planned, errors = mpc.input_plan(args.input)
+    args.output.mkdir(parents=True, exist_ok=True)
+    args.index.parent.mkdir(parents=True, exist_ok=True)
+    args.pixel_cache.parent.mkdir(parents=True, exist_ok=True)
+    identity = [{"path": str(path), **detail} for path, detail in planned]
+    source_numbers = {path: number for number, (path, _) in enumerate(planned, 1)}
+    with (
+        closing(sqlite3.connect(args.output / "writer.sqlite", timeout=0)) as writer,
+        closing(sqlite3.connect(args.index, timeout=30)) as catalog_db,
+        closing(sqlite3.connect(args.pixel_cache, timeout=30, check_same_thread=False)) as pixels_db,
+    ):
+        writer.execute("BEGIN IMMEDIATE")
+        index = mpc.SceneIndex(catalog_db, mpc.INDEX_TILE_DEGREES, mpc.MAX_INDEX_PAGES,
+                               allow_fetch=args.mode != "match")
+        run_id = mpc.configure_run(args, identity, index)
+        accepted, duplicates = mpc.reuse_or_scan_ids(planned, errors, args.output)
+        failure_log = FailedSceneLog(args.output / FAILED_SCENES_FILE, run_id)
+        try:
+            process_inputs(args, index, accepted, source_numbers, duplicates, errors, run_id,
+                           PixelCache(pixels_db), failure_log, started)
+        finally:
+            mpc.save_json(args.output / "input_file_anomalies.json", errors)
+
+
+def main():
+    root = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--mode", choices=("all", "index", "match"), default="all")
+    parser.add_argument("--input", type=Path, default=root / INPUT_PARQUET)
+    parser.add_argument("--output", type=Path, default=root / OUTPUT_DIR)
+    parser.add_argument("--index", type=Path, default=root / INDEX_FILE)
+    parser.add_argument("--pixel-cache", type=Path, default=root / PIXEL_CACHE if PIXEL_CACHE is not None else None)
+    parser.add_argument("--search-days", type=int, default=SEARCH_DAYS)
+    parser.add_argument("--size", type=int, choices=(3, 5), default=NEIGHBORHOOD)
+    parser.add_argument("--missions", nargs="+", choices=mpc.MISSIONS, default=mpc.MISSIONS_TO_USE)
+    parser.add_argument("--include-tier2", action=argparse.BooleanOptionalAction, default=mpc.INCLUDE_TIER2)
+    parser.add_argument("--water-rule", choices=("qa_water", "mndwi", "and", "or"), default=mpc.WATER_RULE)
+    parser.add_argument("--min-mndwi", type=float, default=mpc.MIN_MNDWI)
+    parser.add_argument("--max-distance-m", type=float, default=mpc.MAX_DISTANCE_M)
+    parser.add_argument("--workers", type=int, default=SCENE_WORKERS)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--group-batches", type=int, default=GROUP_BATCHES)
+    parser.add_argument("--cache-mb", type=int, default=BLOCK_CACHE_MIB)
+    parser.add_argument("--combine", action=argparse.BooleanOptionalAction, default=mpc.COMBINE_TABLES)
+    args = parser.parse_args()
+    args.input, args.output, args.index = (path.resolve() for path in (args.input, args.output, args.index))
+    args.pixel_cache = (args.pixel_cache or args.output / "native_pixel_cache.sqlite").resolve()
+    write_paths = (args.output, args.index, args.pixel_cache)
+    if any(path == args.input or args.input.is_dir() and path.is_relative_to(args.input) for path in write_paths):
+        parser.error("结果、影像索引和像元缓存应放在输入目录外。")
+    if args.index == args.pixel_cache:
+        parser.error("影像目录与像元缓存使用各自的 SQLite 文件。")
+    if args.search_days < 0 or args.cache_mb < 0 or min(args.workers, args.batch_size, args.group_batches) < 1:
+        parser.error("并发、每批记录数和每组批数应为正数，时间窗和内存缓存应非负。")
+    uses_mndwi = args.water_rule in {"mndwi", "and", "or"}
+    if uses_mndwi != (args.min_mndwi is not None) or (uses_mndwi and not math.isfinite(args.min_mndwi)):
+        parser.error("使用 MNDWI 的规则必须指定有限阈值，其他规则请留空。")
+    if args.max_distance_m is not None and (
+        not args.water_rule or not math.isfinite(args.max_distance_m) or args.max_distance_m < 0
+    ):
+        parser.error("最大距离须为有限非负数，并与选格规则同时使用。")
+    try:
+        mpc.load_backend()
+    except ModuleNotFoundError as error:
+        parser.exit(2, f"缺少依赖 {error.name}，请沿用原版 MPC 的安装环境。\n")
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
+''')
+
+# ===== Embedded module: landsat_mpc_optimized_io =====
+_load_embedded_module('landsat_mpc_optimized_io', r'''"""Local STAC matching, resumable band cache, and instrumented native COG reads."""
+
+from collections import Counter, OrderedDict, defaultdict
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+import math
+from threading import Lock
+from time import perf_counter, sleep
+from urllib.parse import unquote, urlsplit
+import zlib
+
+import requests
+
+import landsat_mpc_pipeline as mpc
+from landsat_mpc_scene_reuse import PixelCache, SceneAssetReadError, group_cells, pack_grid, unpack_grid
+
+
+@contextmanager
+def timed(metrics, key):
+    start = perf_counter()
+    try:
+        yield
+    finally:
+        metrics[key] += perf_counter() - start
+
+
+class Catalog(mpc.SceneIndex):
+    """Reuse existing tiles and index exact footprints once per tile."""
+
+    def __init__(self, *args, lazy=False):
+        super().__init__(*args)
+        from shapely import STRtree
+
+        self.tree_type = STRtree
+        self.trees = OrderedDict()
+        self.lazy = lazy
+
+    def fetch(self, address):
+        with timed(self.metrics, "stac_query_seconds"):
+            return super().fetch(address)
+
+    def load(self, address):
+        started, network = perf_counter(), self.metrics["stac_query_seconds"]
+        try:
+            return super().load(address)
+        finally:
+            self.metrics["catalog_sql_decode_seconds"] += max(
+                0, perf_counter() - started - (self.metrics["stac_query_seconds"] - network))
+
+    def tree(self, address):
+        if address not in self.trees:
+            with timed(self.metrics, "stac_spatial_index_seconds"):
+                if self.lazy:
+                    entries = self.lazy_tile(address)
+                    tree = self.tree_type([entry[2] for entry in entries])
+                else:
+                    _, entries = self.get(address)
+                    tree = self.tree_type([entry[2].context for entry in entries])
+            self.trees[address] = (tree, entries)
+            if len(self.trees) > 40:
+                self.trees.popitem(last=False)
+        else:
+            self.trees.move_to_end(address)
+            self.metrics["stac_spatial_index_hits"] += 1
+        return self.trees[address]
+
+    def lazy_tile(self, address):
+        from pystac.utils import str_to_datetime
+
+        x, y, month = address
+        key = f"{mpc.PIPELINE_VERSION}/{mpc.COLLECTION}/{self.width}/{x}/{y}/{month:%Y-%m}"
+        with timed(self.metrics, "catalog_sql_decode_seconds"):
+            cached = self.db.execute("SELECT items FROM tiles WHERE key=?", (key,)).fetchone()
+        if cached is None:
+            if not self.allow_fetch:
+                raise ValueError(f"Missing STAC index partition {key}")
+            raw = self.fetch(address)
+            with timed(self.metrics, "catalog_sql_decode_seconds"), self.db:
+                self.db.execute("INSERT OR IGNORE INTO tiles VALUES (?,?)",
+                                (key, zlib.compress(mpc.json_text(raw).encode("utf-8"), 4)))
+                cached = self.db.execute("SELECT items FROM tiles WHERE key=?", (key,)).fetchone()
+        else:
+            self.metrics["index_disk_hits"] += 1
+        entries = []
+        with timed(self.metrics, "catalog_sql_decode_seconds"):
+            for raw in json.loads(zlib.decompress(cached[0])):
+                props = raw["properties"]
+                if props.get("platform") not in mpc.PLATFORMS:
+                    continue
+                if not props.get("datetime") or raw.get("geometry") is None:
+                    raise ValueError(f"STAC item lacks an acquisition time or geometry: {raw['id']}")
+                entries.append((str_to_datetime(props["datetime"]), raw, mpc.shape(raw["geometry"]), None))
+        return sorted(entries, key=lambda row: (row[0], row[1]["id"]))
+
+    def candidates(self, records, args):
+        tiers = {"T1", "T2"} if args.include_tier2 else {"T1"}
+        found, items, lookups = {}, {}, {}
+        for row in records:
+            record_id = row["record_id"]
+            start, end = row["search_start_utc"], row["search_end_utc_exclusive"]
+            if start is None:
+                found[record_id] = []
+                continue
+            key = (row["longitude"], row["latitude"], start, end)
+            if key not in lookups:
+                point = mpc.Point(*key[:2])
+                assets = set()
+                for address in mpc.tile_months(row, self.width):
+                    tree, entries = self.tree(address)
+                    with timed(self.metrics, "stac_footprint_match_seconds"):
+                        for index in tree.query(point, predicate="covered_by"):
+                            instant, item, _, asset = entries[index]
+                            props = item["properties"] if asset is None else item.properties
+                            if (start <= instant < end and mpc.PLATFORMS[props["platform"]] in args.missions
+                                    and props.get("landsat:collection_category") in tiers):
+                                if asset is None:
+                                    item = mpc.Item.from_dict(item)
+                                    versions = mpc.product_prefixes(
+                                        unquote(urlsplit(band.href).path).rsplit("/", 1)[-1]
+                                        for band in item.assets.values())
+                                    version = next(iter(versions)) if len(versions) == 1 else ""
+                                    asset = f"{mpc.STAC_URL}/collections/{mpc.COLLECTION}/items/{item.id}#{version}"
+                                    entries[index] = instant, item, entries[index][2], asset
+                                    self.metrics["lazy_materialized_items"] += 1
+                                assets.add(asset)
+                                items[asset] = item
+                lookups[key] = sorted(assets)
+            found[record_id] = lookups[key]
+        return found, items, len(lookups)
+
+
+class BandCache(PixelCache):
+    """Read legacy complete cells. Store partial coverage separately, keyed by reference grid."""
+
+    def __init__(self, db):
+        super().__init__(db)
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS band_cache_grids (
+                scene_key TEXT PRIMARY KEY, grids TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS band_cache_cells (
+                scene_key TEXT NOT NULL, block_row INTEGER NOT NULL, block_col INTEGER NOT NULL,
+                cells BLOB NOT NULL, PRIMARY KEY(scene_key, block_row, block_col)
+            ) WITHOUT ROWID;
+        """)
+
+    def all_grids(self, key, metrics):
+        with timed(metrics, "pixel_cache_read_seconds"), self.lock:
+            old = self.db.execute("SELECT grids FROM scene_grids WHERE scene_key=?", (key,)).fetchone()
+            new = self.db.execute("SELECT grids FROM band_cache_grids WHERE scene_key=?", (key,)).fetchone()
+        legacy = {band: unpack_grid(grid) for band, grid in json.loads(old[0]).items()} if old else {}
+        current = {band: unpack_grid(grid) for band, grid in json.loads(new[0]).items()} if new else {}
+        return legacy, current
+
+    def values(self, key, cells, reference, legacy, metrics):
+        combined = defaultdict(dict)
+        if legacy:
+            with timed(metrics, "pixel_cache_read_seconds"):
+                for cell, raw in self.load_cells(key, cells, reference).items():
+                    # The legacy format omits masked values after a successful band read.
+                    combined[cell].update({band: raw.get(band) for band in legacy})
+                    metrics["legacy_cache_cells"] += 1
+        with timed(metrics, "pixel_cache_read_seconds"), self.lock:
+            for address, wanted in group_cells(cells, replace(reference, blocks=(256, 256))).items():
+                hit = self.db.execute(
+                    "SELECT cells FROM band_cache_cells WHERE scene_key=? AND block_row=? AND block_col=?",
+                    (key, *address),
+                ).fetchone()
+                if hit:
+                    cached = json.loads(zlib.decompress(hit[0]))
+                    for label, cell in wanted.items():
+                        combined[cell].update(cached.get(label, {}))
+        return combined
+
+    def store(self, key, reference, grids, delta, metrics):
+        if not delta:
+            return
+        with timed(metrics, "pixel_cache_write_seconds"), self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            hit = self.db.execute("SELECT grids FROM band_cache_grids WHERE scene_key=?", (key,)).fetchone()
+            existing = json.loads(hit[0]) if hit else {}
+            for band, grid in grids.items():
+                packed = json.loads(mpc.json_text(pack_grid(grid)))
+                if existing.setdefault(band, packed) != packed:
+                    raise RuntimeError(f"Native grid changed for {key} / {band}")
+            self.db.execute("INSERT OR REPLACE INTO band_cache_grids VALUES (?, ?)", (key, mpc.json_text(existing)))
+            for address, wanted in group_cells(delta, replace(reference, blocks=(256, 256))).items():
+                block = (key, *address)
+                hit = self.db.execute(
+                    "SELECT cells FROM band_cache_cells WHERE scene_key=? AND block_row=? AND block_col=?", block
+                ).fetchone()
+                cached = json.loads(zlib.decompress(hit[0])) if hit else {}
+                for label, cell in wanted.items():
+                    values = cached.setdefault(label, {})
+                    for band, value in delta[cell].items():
+                        if values.setdefault(band, value) != value:
+                            raise RuntimeError(f"Native DN changed for {key} / {cell} / {band}")
+                payload = zlib.compress(mpc.json_text(cached).encode("utf-8"), 3)
+                self.db.execute("INSERT OR REPLACE INTO band_cache_cells VALUES (?,?,?,?)", (*block, payload))
+        metrics["pixel_cache_scene_commits"] += 1
+
+
+class BandFailure(Exception):
+    def __init__(self, band, stage, original):
+        self.issue = SceneAssetReadError(band, stage, original).record
+        status = self.issue.get("http_status")
+        self.issue["reason"] = ("asset_not_found" if status in (404, 410) and stage != "sign"
+                                else "format_or_invalid_response" if "supported file format" in self.issue["message"].lower()
+                                else "remote_read_error")
+        self.issue["retryable"] = self.issue["reason"] != "asset_not_found"
+        super().__init__(self.issue["message"])
+
+
+class RasterAccess(mpc.BlockCache):
+    """Cache verified grids and blocks. Keep a small number of exclusive open readers."""
+
+    def __init__(self, args):
+        super().__init__(args.cache_mb)
+        self.args = args
+        self.readers = OrderedDict()
+        self.tokens = {}
+        self.absent_assets = {}
+
+    def close(self):
+        for _, reader in self.readers.values():
+            reader.close()
+        self.readers.clear()
+
+    def sign(self, href, metrics):
+        from planetary_computer.sas import SASToken, Settings
+
+        parts = urlsplit(href)
+        if parts.scheme != "https" or parts.hostname != mpc.BLOB_HOST or parts.query:
+            raise ValueError("Unexpected unsigned MPC blob URL")
+        container = parts.path.split("/")[1]
+        settings = Settings.get()
+        with timed(metrics, "sas_sign_seconds"), self.sign_lock:
+            token = self.tokens.get(container)
+            if not token or token.ttl() < 60:
+                try:
+                    with timed(metrics, "sas_request_seconds"):
+                        metrics["sas_requests"] += 1
+                        headers = ({"Ocp-Apim-Subscription-Key": settings.subscription_key}
+                                   if settings.subscription_key else None)
+                        response = requests.get(f"{settings.sas_url}/{parts.hostname.split('.')[0]}/{container}",
+                                                headers=headers, timeout=(10, 20))
+                        response.raise_for_status()
+                except requests.RequestException as error:
+                    raise BandFailure(None, "sign", error) from None
+                try:
+                    token = SASToken(**response.json())
+                except (ValueError, TypeError):
+                    raise BandFailure(None, "sign", ValueError("Invalid SAS response")) from None
+                self.tokens[container] = token
+            else:
+                metrics["sas_token_hits"] += 1
+            return token.sign(href).href, perf_counter() + max(0, token.ttl() - 60)
+
+    @contextmanager
+    def reader(self, href, band, metrics):
+        with self.lock:
+            cached = self.readers.pop(href, None)
+        if cached is not None and perf_counter() < cached[0]:
+            deadline, source = cached
+            metrics["reader_reuses"] += 1
+        else:
+            if cached is not None:
+                cached[1].close()
+            try:
+                signed, deadline = self.sign(href, metrics)
+            except BandFailure as error:
+                error.issue["band"] = band
+                raise
+            try:
+                with timed(metrics, "cog_open_seconds"):
+                    metrics["cog_open_attempts"] += 1
+                    source = mpc.rasterio.open(signed)
+                metrics["cog_opens"] += 1
+            except mpc.RasterioIOError as error:
+                raise BandFailure(band, "open", error) from None
+        try:
+            yield source
+        except BaseException:
+            source.close()
+            raise
+        else:
+            displaced = []
+            if self.args.handles:
+                with self.lock:
+                    if previous := self.readers.get(href):
+                        displaced.append(previous)
+                    self.readers[href] = (deadline, source)
+                    if len(self.readers) > self.args.handles:
+                        _, oldest = self.readers.popitem(last=False)
+                        displaced.append(oldest)
+            else:
+                source.close()
+            for _, obsolete in displaced:
+                obsolete.close()
+
+    def grid(self, source, href, band):
+        result = mpc.BandGrid(source.crs, source.transform, source.height, source.width, source.block_shapes[0],
+                              band in mpc.QA and source.nodata == 0
+                              and set(source.mask_flag_enums[0]) == {mpc.MaskFlags.nodata})
+        if result.crs is None:
+            return None
+        self.put_grid(href, result)
+        return result
+
+    def band_attempt(self, href, band, grid, reference, remaining, delta, metrics):
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            source = None
+            if grid is None:
+                source = stack.enter_context(self.reader(href, band, metrics))
+                grid = self.grid(source, href, band)
+            if grid is None or (reference is not None and geometry(grid)[:2] != geometry(reference)[:2]):
+                return grid
+            local = delta
+            blocks = defaultdict(list)
+            height, width = grid.blocks
+            for row, col in remaining:
+                if 0 <= row < grid.height and 0 <= col < grid.width:
+                    blocks[row // height, col // width].append((row, col))
+                else:
+                    local[row, col][band] = None
+            for address, cells in blocks.items():
+                data = self.get((href, address))
+                if data is None:
+                    if source is None:
+                        source = stack.enter_context(self.reader(href, band, metrics))
+                    try:
+                        with timed(metrics, "cog_block_seconds"):
+                            metrics["cog_block_attempts"] += 1
+                            data = source.read(1, window=source.block_window(1, *address), masked=not grid.keep_qa_zero)
+                    except mpc.RasterioIOError as error:
+                        raise BandFailure(band, "read", error) from None
+                    metrics["cog_blocks_read"] += 1
+                    metrics["decoded_bytes"] += data.nbytes
+                    self.put((href, address), data)
+                else:
+                    metrics["block_cache_hits"] += 1
+                y, x = address[0] * height, address[1] * width
+                with timed(metrics, "native_value_copy_seconds"):
+                    for row, col in cells:
+                        value = data[row - y, col - x]
+                        local[row, col][band] = None if mpc.np.ma.is_masked(value) else int(value)
+            return grid
+
+    def band(self, href, band, grid, reference, remaining, delta, metrics):
+        with self.lock:
+            absent = self.absent_assets.get(href)
+        if absent:
+            metrics["asset_not_found_reuses"] += 1
+            return self.get_grid(href), dict(absent, attempts=0)
+        for attempt in range(1, self.args.attempts + 1):
+            try:
+                result = self.band_attempt(href, band, grid or self.get_grid(href), reference,
+                                           [cell for cell in remaining if band not in delta.get(cell, {})],
+                                           delta, metrics)
+                return result, None
+            except BandFailure as error:
+                issue = error.issue
+                issue["attempts"] = attempt
+                if not issue["retryable"]:
+                    with self.lock:
+                        self.absent_assets[href] = dict(issue)
+                    return self.get_grid(href), issue
+                if attempt == self.args.attempts:
+                    return self.get_grid(href), issue
+                if issue.get("http_status") in (401, 403):
+                    with self.sign_lock:
+                        self.tokens.pop(urlsplit(href).path.split("/")[1], None)
+                metrics["band_retries"] += 1
+                with timed(metrics, "retry_wait_seconds"):
+                    sleep(0.5 * 2 ** (attempt - 1))
+
+
+def geometry(grid):
+    return grid.crs, grid.transform, grid.height, grid.width
+
+
+def catalog_geometry(pair):
+    props = json.loads(pair["image_properties_json"])["stac_properties"]
+    shape, affine, epsg = (props.get(name) for name in ("proj:shape", "proj:transform", "proj:epsg"))
+    if not shape or not affine or not epsg or len(shape) != 2 or len(affine) not in (6, 9):
+        return None
+    if len(affine) == 9 and affine[6:] != [0, 0, 1]:
+        return None
+    if min(shape) < 1 or not all(math.isfinite(item) for item in affine[:6]):
+        return None
+    return mpc.rasterio.crs.CRS.from_epsg(epsg), mpc.rasterio.Affine(*affine[:6]), *shape
+''')
+
+# ===== Embedded module: landsat_mpc_optimized =====
+_load_embedded_module('landsat_mpc_optimized', r'''"""Isolated MPC matcher. The production launchers and the two original scripts need no changes."""
+
+import argparse
+from collections import Counter, defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
+from dataclasses import replace
+from hashlib import sha256
+from itertools import islice
+import json
+import math
+from pathlib import Path
+import shutil
+import sqlite3
+from tempfile import TemporaryDirectory
+from time import perf_counter, process_time
+
+import pyarrow as pa
+
+import landsat_mpc_pipeline as mpc
+import landsat_mpc_scene_reuse as original
+from landsat_mpc_optimized_io import BandCache, Catalog, RasterAccess, catalog_geometry, geometry, timed
+
+
+TEMPERATURE = {*mpc.ST, "ST_QA"}
+ISSUES = "band_issues.jsonl"
+CONTRACT = "mpc_output_contract.json"
+RAW_COLUMNS = {band: ("dn_" if band in mpc.SR + mpc.ST else "") + band.lower() for band in mpc.SAMPLE_BANDS}
+
+
+def raw_pixel(slot, pair, values, derive):
+    if derive and slot["row"] is not None:
+        return mpc.pixel_row({**slot, **values}, pair)
+    offsets = (slot["row_offset"], slot["col_offset"])
+    return {
+        **slot, **{column: values.get(band) for band, column in RAW_COLUMNS.items()},
+        "pixel_id": mpc.stable_id(pair["pair_id"], *offsets),
+        "product_pixel_id": mpc.stable_id(pair["product_pair_id"], *offsets),
+        "mndwi_status": "deferred" if slot["row"] is not None else "grid_unresolved",
+        "pixel_status": "deferred" if slot["row"] is not None else "grid_unresolved",
+    }
+
+
+def unresolved_slots(pair, size):
+    radius = size // 2
+    for number, (row, col) in enumerate(((r, c) for r in range(-radius, radius + 1)
+                                         for c in range(-radius, radius + 1)), 1):
+        yield {"pair_id": pair["pair_id"], "pixel_number": number, "row_offset": row, "col_offset": col,
+               "row": None, "col": None}
+
+
+def reason(band, name, retryable=False):
+    return {"band": band, "reason": name, "retryable": retryable, "operation": None,
+            "type": None, "attempts": 0}
+
+
+def mark_affected(issues, output, values=None):
+    for band, issue in issues.items():
+        issue["affected"] = {pair_id: [pixel["pixel_id"] for pixel in rows
+                                      if values is None or issue["reason"] == "temperature_deferred"
+                                      or band not in values[pixel["row"], pixel["col"]]]
+                             for pair_id, rows in output.items()}
+    return issues
+
+
+def scene(key, job, records, args, reader, cache, targets=None):
+    metrics = Counter()
+    bands = job.bands
+    wanted = set(bands) if targets is None else set(bands) & targets
+    if args.bands == "primary":
+        wanted -= TEMPERATURE
+    issues = {band: reason(band, "temperature_deferred") for band in set(bands) - wanted
+              if args.bands == "primary" and band in TEMPERATURE}
+    anchor = next(band for band in mpc.SR if band in bands)
+    legacy, stored = cache.all_grids(key, metrics)
+    cached_reference = stored.pop("__reference__", stored.get(anchor))
+    grids = {**legacy, **stored}
+    delta = defaultdict(dict)
+    config = {**mpc.GDAL_CONFIG, "GDAL_HTTP_MAX_RETRY": "0"}
+    if args.no_head:
+        config["CPL_VSIL_CURL_USE_HEAD"] = "NO"
+    with mpc.rasterio.Env(**config):
+        reference = grids.get(anchor) or reader.get_grid(bands[anchor])
+        canonical_error = None
+        if reference is None:
+            reference, canonical_error = reader.band(bands[anchor], anchor, None, None, (), delta, metrics)
+        if reference is None:
+            declared = catalog_geometry(job.pairs[0])
+            # A second, readable COG must independently confirm CRS, transform and shape.
+            if declared:
+                for band in (name for name in bands if name != anchor and name in mpc.SR + mpc.QA):
+                    verified, error = reader.band(bands[band], band, grids.get(band), None, (), delta, metrics)
+                    if error:
+                        issues[band] = error
+                    if verified and geometry(verified) == declared:
+                        reference = grids[band] = verified
+                        metrics["verified_grid_fallback"] += 1
+                        break
+            if canonical_error:
+                issues[anchor] = canonical_error
+        else:
+            grids[anchor] = reference
+
+        if reference is None:
+            issues.setdefault(anchor, reason(anchor, "native_reference_unavailable", True))
+            for band in wanted - set(issues):
+                issues[band] = reason(band, "native_grid_unresolved", True)
+            for pair in job.pairs:
+                pair.update(bands=[], unaligned_bands=[])
+            output = {p["pair_id"]: [raw_pixel(slot, p, {}, False) for slot in unresolved_slots(p, args.size)]
+                      for p in job.pairs}
+            return output, mark_affected(issues, output), metrics
+
+        if stored and (cached_reference is None or geometry(reference) != geometry(cached_reference)):
+            raise RuntimeError(f"Cached native reference differs for {job.pairs[0]['product_id']}. "
+                               "Keep the published results and verify this product grid in a fresh pixel cache.")
+        with timed(metrics, "native_geometry_seconds"):
+            slots, _, centers = mpc.scene_slots(reference, job.pairs, records, args.size)
+        values = cache.values(key, centers, reference, legacy, metrics)
+        unaligned = set()
+        for band, href in bands.items():
+            if band not in wanted:
+                continue
+            grid = grids.get(band)
+            remaining = [cell for cell in centers if band not in values[cell]]
+            metrics["band_cells_cache_hits"] += len(centers) - len(remaining)
+            if not remaining:
+                continue
+            if band in issues:
+                continue
+            grid, error = reader.band(href, band, grid, reference, remaining, delta, metrics)
+            if error:
+                issues[band] = error
+            elif grid is None:
+                issues[band] = reason(band, "band_grid_missing")
+            elif geometry(grid)[:2] != geometry(reference)[:2]:
+                unaligned.add(band)
+                issues[band] = reason(band, "unaligned_native_grid")
+            else:
+                grids[band] = grid
+        for cell, succeeded in delta.items():
+            values[cell].update(succeeded)
+        # Only successfully observed or masked cells have a key. A failed read is absent.
+        cache.store(key, reference, {**grids, "__reference__": replace(reference, blocks=(256, 256), keep_qa_zero=False)},
+                    delta, metrics)
+        metrics["band_cells_newly_known"] += sum(map(len, delta.values()))
+
+    usable = [band for band in bands if band in wanted and
+              (band not in issues or any(band in raw for raw in values.values()))]
+    with timed(metrics, "local_pixel_rows_seconds"):
+        if wanted != set(bands):
+            values = {cell: {band: value for band, value in raw.items() if band in wanted}
+                      for cell, raw in values.items()}
+        output = {}
+        for pair in job.pairs:
+            pair.update(grid_crs=reference.crs.to_string(), grid_transform=list(reference.transform)[:6],
+                        bands=usable, unaligned_bands=sorted(unaligned))
+            output[pair["pair_id"]] = [
+                raw_pixel(slot, pair, values[slot["row"], slot["col"]], args.derive == "inline")
+                for slot in slots[pair["pair_id"]]
+            ]
+    return output, mark_affected(issues, output, values), metrics
+
+
+def plan(table, args, index, duplicates, target, locator, run_id, scope):
+    started = perf_counter()
+    if "sample_timestamp_utc" not in table.column_names:
+        table = table.append_column("sample_timestamp_utc", pa.nulls(table.num_rows, mpc.STAMP))
+    rows = mpc.prepare_observations(table, args.search_days, duplicates)
+    anomalies = mpc.anomalies_table(table, rows, Path(locator["file"]), locator["first_row"], range(len(rows)))
+    keep = [i for i, row in enumerate(rows) if row["has_unique_id"]]
+    if scope is not None:
+        keep = [i for i in keep if rows[i]["record_id"] in scope["records"]]
+    table = table.take(pa.array(keep, type=mpc.INT))
+    rows = [rows[i] for i in keep]
+    lookups_before = index.metrics.copy()
+    found, items, count = index.candidates(rows, args)
+    discovery = {}
+    if scope is not None:
+        for record_id, asset_ids in found.items():
+            found[record_id] = [asset for asset in asset_ids
+                                if asset.rsplit("#", 1)[-1] in scope["records"][record_id]]
+    for alias in {asset for ids in found.values() for asset in ids}:
+        discovery[alias] = mpc.scene_metadata(items[alias])
+    pairs = mpc.make_pairs([row for row in rows if row["search_start_utc"] is not None], found,
+                           {key: val[0] for key, val in discovery.items()})
+    if scope is not None:
+        expected = set(scope["pairs"])
+        if not expected.issubset(pair["pair_id"] for pair in pairs):
+            raise RuntimeError(f"Could not resolve requested original product and pair IDs in {target.name}")
+        pairs = [pair for pair in pairs if pair["pair_id"] in expected]
+        for pair in pairs:
+            version = original.scene_key(pair, discovery[pair["asset_id"]][1])
+            if version != scope["scene_keys"][pair["pair_id"]]:
+                raise ValueError(f"Original scene version or metadata changed for {pair['pair_id']}")
+    manifest = {"batch": target.name, "run_id": run_id, "backend": "Microsoft Planetary Computer",
+                "extractor": "mpc_optimized", "source": locator, "neighborhood_size": args.size,
+                "lookup_groups": count, "discovery_seconds": perf_counter() - started,
+                "stac_metrics": {k: v - lookups_before[k] for k, v in index.metrics.items()}}
+    batch = original.Batch(target, table, rows, pairs, {key: val[1] for key, val in discovery.items()},
+                           anomalies, manifest, started)
+    mpc.progress("候选", f"{target.name} 候选配对 {len(pairs)} 个。")
+    return batch
+
+
+def publish(batch, issues, args):
+    started = perf_counter()
+    pairs, output = batch.pairs, batch.pixels
+    if len({p["pair_id"] for p in pairs}) != len(pairs) or set(output) != {p["pair_id"] for p in pairs}:
+        raise RuntimeError(f"Pair alignment failed in {batch.target.name}")
+    ids = set()
+    for pair_id, pixels in output.items():
+        if [p["pixel_number"] for p in pixels] != list(range(1, args.size ** 2 + 1)):
+            raise RuntimeError(f"Native neighbourhood incomplete for {pair_id}")
+        for pixel in pixels:
+            if pixel["pair_id"] != pair_id or pixel["pixel_id"] in ids:
+                raise RuntimeError(f"Pixel identity mismatch for {pair_id}")
+            ids.add(pixel["pixel_id"])
+    selection = [mark for pair in pairs for mark in mpc.screen(
+        pair, output[pair["pair_id"]], args.min_mndwi, args.water_rule, args.size, args.max_distance_m
+    ) if pair["grid_crs"]] if args.water_rule else []
+    tables = {"observations": mpc.observations_with_status(batch.table, batch.records),
+              "candidate_scenes": pa.Table.from_pylist(pairs, schema=mpc.PAIR_SCHEMA),
+              "native_pixels": pa.Table.from_pylist([pixel for p in pairs for pixel in output[p["pair_id"]]],
+                                                   schema=mpc.PIXEL_SCHEMA),
+              "selection": pa.Table.from_pylist(selection, schema=mpc.RULE_SCHEMA)}
+    if batch.anomalies is not None:
+        tables["input_anomalies"] = batch.anomalies
+    batch.metrics["local_table_seconds"] += perf_counter() - started
+    payload = "".join(mpc.json_text(item) + "\n" for item in
+                      sorted(issues, key=lambda x: (x["product_id"], x["error"]["band"] or ""))).encode("utf-8")
+    batch.manifest.update(raster_metrics=dict(batch.metrics), band_issue_rows=len(issues),
+                          band_issues_sha256=sha256(payload).hexdigest())
+    with TemporaryDirectory(prefix="publish-", dir=batch.target.parent) as temporary:
+        ready = Path(temporary) / batch.target.name
+        mpc.publish_batch(ready, tables, batch.manifest)
+        (ready / ISSUES).write_bytes(payload)
+        ready.rename(batch.target)
+    return batch.manifest
+
+
+def extract(batches, scopes, args, cache, reader, pool):
+    jobs, by_batch = {}, defaultdict(list)
+    records = {row["record_id"]: row for batch in batches for row in batch.records}
+    for batch in batches:
+        grouped = defaultdict(list)
+        for pair in batch.pairs:
+            grouped[pair["asset_id"]].append(pair)
+        for asset, pairs in grouped.items():
+            bands = batch.assets[asset]
+            key = original.scene_key(pairs[0], bands)
+            jobs.setdefault(key, original.SceneJob(bands))
+            jobs[key].pairs.extend(pairs)
+            jobs[key].batches.append((batch, pairs))
+            batch.pending += 1
+    order = deque(batches)
+    waiting = iter(tuple(jobs))
+
+    def schedule(key):
+        job = jobs[key]
+        bands = None
+        if scopes is not None:
+            bands = set().union(*(scopes[batch.target.name]["pairs"][pair["pair_id"]]
+                                  for batch, pairs in job.batches for pair in pairs))
+        return pool.submit(scene, key, job, records, args, reader, cache, bands)
+
+    submitted_at = {}
+    pending = {}
+    for key in islice(waiting, args.workers):
+        pending[schedule(key)] = key
+        submitted_at[key] = perf_counter()
+    finished, starts = 0, len(jobs)
+    last = last_completion = last_diagnostic = perf_counter()
+    while pending:
+        done, _ = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
+        for future in done:
+            key = pending.pop(future)
+            submitted_at.pop(key)
+            last_completion = perf_counter()
+            job = jobs.pop(key)
+            pixels, issues, metrics = future.result()
+            for ordinal, (batch, pairs) in enumerate(job.batches):
+                pair_ids = {p["pair_id"] for p in pairs}
+                batch.pixels.update({pair_id: pixels[pair_id] for pair_id in pair_ids})
+                for error in issues.values():
+                    band = error["band"]
+                    affected = [{"record_id": p["record_id"], "pair_id": p["pair_id"],
+                                 "pixel_ids": error["affected"][p["pair_id"]]}
+                                for p in pairs if error["affected"][p["pair_id"]] and
+                                (scopes is None or band in scopes[batch.target.name]["pairs"][p["pair_id"]])]
+                    if affected:
+                        by_batch[batch.target.name].append({"scene_key": key, "product_id": pairs[0]["product_id"],
+                                                           "asset_id": pairs[0]["asset_id"],
+                                                           "error": {k: v for k, v in error.items() if k != "affected"},
+                                                           "pairs": affected})
+                if ordinal == 0:
+                    batch.metrics.update(metrics)
+                    batch.metrics["scenes_processed"] += 1
+                    batch.metrics["scenes_with_read_error"] += any(
+                        issue["operation"] is not None for issue in issues.values())
+                else:
+                    batch.metrics["scene_reuses_in_group"] += 1
+                batch.pending -= 1
+            finished += 1
+            if next_key := next(waiting, None):
+                pending[schedule(next_key)] = next_key
+                submitted_at[next_key] = perf_counter()
+        now = perf_counter()
+        stall = getattr(args, "stall_seconds", 0)
+        if stall and pending and now - last_completion >= stall and now - last_diagnostic >= stall:
+            active = sorted(submitted_at, key=submitted_at.get)
+            details = [{"product_id": jobs[key].pairs[0]["product_id"],
+                        "seconds_pending":round(now-submitted_at[key],1),
+                        "pairs":len(jobs[key].pairs)} for key in active]
+            mpc.progress("stall", mpc.json_text({"seconds_without_completion":round(now-last_completion,1),
+                "finished":finished,"total":starts,"pending":details}))
+            last_diagnostic = now
+        if now - last >= 15 or not pending:
+            mpc.progress("提取", f"本组已完成 {finished}/{starts} 景，等待 {len(pending)} 景。")
+            last = now
+        while order and not order[0].pending:
+            batch = order.popleft()
+            yield publish(batch, by_batch.pop(batch.target.name, []), args)
+    while order:
+        batch = order.popleft()
+        yield publish(batch, by_batch.pop(batch.target.name, []), args)
+
+
+def read_scopes(source, only_bands):
+    selected = {}
+    source_run_id = json.loads((source / "run.json").read_text(encoding="utf-8"))["run_id"]
+    old = source / original.FAILED_SCENES_FILE
+    entries = [(None, old)] if old.is_file() else []
+    entries.extend((p.parent.name, p) for p in sorted((source / "batches").glob(f"batch_*/{ISSUES}")))
+    for batch_name, file in entries:
+        data = file.read_bytes()
+        if batch_name:
+            manifest = json.loads((file.parent / "run_manifest.json").read_text(encoding="utf-8"))
+            if (manifest["run_id"] != source_run_id or manifest["batch"] != batch_name
+                    or sha256(data).hexdigest() != manifest.get("band_issues_sha256")):
+                raise ValueError(f"Repair source integrity check failed: {file}")
+        for line in data.splitlines(keepends=True):
+            if not line.endswith(b"\n") and not batch_name:
+                continue
+            issue = json.loads(line)
+            if not batch_name and issue["run_id"] != source_run_id:
+                raise ValueError("Legacy failure ledger has an unexpected run ID")
+            # A legacy skipped scene has no output rows to patch. Reconstruct all its bands.
+            targets = set(mpc.SAMPLE_BANDS) if not batch_name else {issue["error"]["band"]}
+            if only_bands:
+                targets &= only_bands
+            if not targets:
+                continue
+            name = batch_name or issue["batch"]
+            scope = selected.setdefault(name, {"records": defaultdict(set), "pairs": defaultdict(set), "scene_keys": {}})
+            for pair in issue["pairs"]:
+                scope["records"][pair["record_id"]].add(issue["product_id"])
+                scope["pairs"][pair["pair_id"]].update(targets)
+                if scope["scene_keys"].setdefault(pair["pair_id"], issue["scene_key"]) != issue["scene_key"]:
+                    raise ValueError("Conflicting scene keys found for one repair pair")
+    return selected
+
+
+def verify_optimized_batch(target, run_id):
+    manifest = mpc.verify_batch(target, run_id)
+    if sha256((target / ISSUES).read_bytes()).hexdigest() != manifest["band_issues_sha256"]:
+        raise ValueError(f"Band issue checksum mismatch: {target}")
+    return manifest
+
+
+def adopt_legacy_batch(source, target, locator, old_run, run_id):
+    manifest = mpc.verify_batch(source, old_run)
+    if locator != manifest.get("source"):
+        raise ValueError(f"Legacy batch input locator differs: {source}")
+    with TemporaryDirectory(prefix="legacy-", dir=target.parent) as temp:
+        stage = Path(temp) / target.name
+        shutil.copytree(source, stage)
+        if (stage / ISSUES).exists():
+            raise ValueError("The continuation source must be a legacy result")
+        manifest.update(run_id=run_id, legacy_source=str(source), legacy_run_id=old_run,
+                        band_issue_rows=0, band_issues_sha256=sha256(b"").hexdigest())
+        (stage / ISSUES).write_bytes(b"")
+        mpc.save_json(stage / "run_manifest.json", manifest)
+        verify_optimized_batch(stage, run_id)
+        stage.rename(target)
+    return manifest
+
+
+def run(args):
+    started, cpu = perf_counter(), process_time()
+    planned, errors = mpc.input_plan(args.input)
+    scopes = read_scopes(args.repair_from, set(args.repair_band or ())) if args.repair_from else None
+    source_marker = None
+    if args.repair_from:
+        source_marker = json.loads((args.repair_from / "run.json").read_text(encoding="utf-8"))
+        if not scopes:
+            raise ValueError("No matching repair requests in the source directory")
+    if args.continue_from:
+        source_marker = json.loads((args.continue_from / "run.json").read_text(encoding="utf-8"))
+    args.output.mkdir(parents=True, exist_ok=True)
+    folders = args.output / "batches"
+    folders.mkdir(exist_ok=True)
+    args.pixel_cache.parent.mkdir(parents=True, exist_ok=True)
+    args.index.parent.mkdir(parents=True, exist_ok=True)
+    totals, metrics = Counter(), Counter()
+    discovery_s = parquet_s = 0.0
+    done, new, adopted = 0, 0, 0
+    specs = [{"path": str(path), **detail} for path, detail in planned]
+    numbers = {path: i for i, (path, _) in enumerate(planned, 1)}
+    reader = RasterAccess(args)
+    contract = {"version": 1, "bands": args.bands, "derive": args.derive,
+                "repair_from": str(args.repair_from) if args.repair_from else None,
+                "repair_requests_sha256": sha256(mpc.json_text({
+                    name: {pair: [scope["scene_keys"][pair], sorted(bands)] for pair, bands in scope["pairs"].items()}
+                    for name, scope in scopes.items()
+                }).encode()).hexdigest() if scopes is not None else None}
+    if args.continue_from:
+        contract["continue_from"] = str(args.continue_from)
+    try:
+        with (closing(sqlite3.connect(args.output / "writer.sqlite", timeout=0)) as writer,
+              closing(sqlite3.connect(args.index, timeout=30)) as catalog_db,
+              closing(sqlite3.connect(args.pixel_cache, timeout=30, check_same_thread=False)) as pixel_db,
+              ThreadPoolExecutor(max_workers=args.workers) as pool):
+            writer.execute("BEGIN IMMEDIATE")
+            marker = args.output / CONTRACT
+            if marker.exists():
+                if json.loads(marker.read_text(encoding="utf-8")) != contract:
+                    raise ValueError("Output contract changed. Use a new output directory.")
+            elif (args.output / "run.json").exists() or any(folders.iterdir()):
+                raise ValueError("Existing production output is not an optimized output. Use a new directory.")
+            else:
+                mpc.save_json(marker, contract)
+            index = Catalog(catalog_db, mpc.INDEX_TILE_DEGREES, mpc.MAX_INDEX_PAGES, args.mode == "all",
+                            lazy=args.lazy_catalog)
+            run_id = mpc.configure_run(args, specs, index)
+            if source_marker and source_marker["run_id"] != run_id:
+                # The same catalog snapshot may live at a different path. Its identity and all other science
+                # settings, including the absolute source paths and input hashes, must still agree.
+                active = json.loads((args.output / "run.json").read_text(encoding="utf-8"))["settings"]
+                expected = {**source_marker["settings"], "index": active["index"]}
+                if expected != active:
+                    raise ValueError("Input, catalog identity or science settings differ from the original run")
+            accepted, duplicates = mpc.reuse_or_scan_ids(planned, errors, args.output)
+            cache = BandCache(pixel_db)
+            group, compared = [], set()
+
+            def account(manifest, fresh):
+                nonlocal done, new, discovery_s, parquet_s
+                totals.update(manifest["rows"])
+                done += 1
+                if fresh:
+                    new += 1
+                    discovery_s += manifest["discovery_seconds"]
+                    parquet_s += manifest["write_seconds"]
+                    metrics.update(manifest["raster_metrics"])
+
+            for path, detail in accepted:
+                if scopes is not None and args.input.is_dir():
+                    prefix = f"batch_{numbers[path]:06d}_"
+                    if not any(name.startswith(prefix) for name in scopes):
+                        continue
+                for first, table in mpc.iter_input_file(path, detail, args.batch_size, errors):
+                    number = (first - 1) // args.batch_size + 1
+                    name = f"batch_{numbers[path]:06d}_{number:06d}" if args.input.is_dir() else f"batch_{number:06d}"
+                    if scopes is not None and name not in scopes:
+                        continue
+                    compared.add(name)
+                    target = folders / name
+                    locator = {**detail, "first_row": first, "input_rows": table.num_rows}
+                    if target.exists():
+                        manifest = verify_optimized_batch(target, run_id)
+                        if manifest["source"] != locator:
+                            raise ValueError(f"Batch locator changed: {name}")
+                        account(manifest, False)
+                    elif args.continue_from and (old_batch := args.continue_from / "batches" / name).exists():
+                        manifest = adopt_legacy_batch(old_batch, target, locator, source_marker["run_id"], run_id)
+                        account(manifest, False)
+                        adopted += 1
+                        mpc.progress("续跑", f"{name} 已复核并沿用旧版 Parquet。")
+                    else:
+                        mpc.progress("规划", f"{name} 从 {path.name} 第 {first} 行开始规划。")
+                        group.append(plan(table, args, index, duplicates, target, locator, run_id,
+                                          scopes[name] if scopes is not None else None))
+                    if len(group) == args.group_batches:
+                        for manifest in extract(group, scopes, args, cache, reader, pool):
+                            account(manifest, True)
+                        group.clear()
+            if group:
+                for manifest in extract(group, scopes, args, cache, reader, pool):
+                    account(manifest, True)
+            if scopes is not None and set(scopes) != compared:
+                raise ValueError("Some source batches could not be reopened for repair")
+            mpc.save_json(args.output / "input_file_anomalies.json", errors)
+            summary = {"run_id": run_id, "total_batches": done, "new_batches": new,
+                       "adopted_legacy_batches": adopted, "rows": dict(totals),
+                       "stac_metrics": dict(index.metrics), "raster_metrics": dict(metrics),
+                       "discovery_seconds": discovery_s, "parquet_write_seconds": parquet_s,
+                       "wall_seconds": perf_counter() - started, "process_cpu_seconds": process_time() - cpu}
+            mpc.save_json(args.output / "run_summary.json", summary)
+            mpc.progress("完成", f"已校验或保存 {done} 批，本次新增 {new} 批。")
+    finally:
+        reader.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--index", type=Path, required=True)
+    parser.add_argument("--pixel-cache", type=Path)
+    parser.add_argument("--mode", choices=("match", "all"), default="match")
+    parser.add_argument("--bands", choices=("all", "primary"), default="all",
+                        help="primary defers ST_B6, ST_B10 and ST_QA")
+    parser.add_argument("--derive", choices=("inline", "later"), default="inline")
+    parser.add_argument("--repair-from", type=Path, help="Existing optimized or legacy result directory")
+    parser.add_argument("--continue-from", type=Path, help="Adopt verified legacy batches from an immutable snapshot")
+    parser.add_argument("--repair-band", nargs="+", choices=mpc.SAMPLE_BANDS)
+    parser.add_argument("--group-batches", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=12)
+    parser.add_argument("--handles", type=int, default=32, help="Limit idle reusable COG handles")
+    parser.add_argument("--attempts", type=int, choices=(1, 2, 3), default=2)
+    parser.add_argument("--cache-mb", type=int, default=512)
+    parser.add_argument("--no-head", action="store_true", help="Experimental: let GDAL open COGs without HTTP HEAD")
+    parser.add_argument("--lazy-catalog", action="store_true", help="Only materialize STAC Items for matched footprints")
+    parser.add_argument("--size", type=int, choices=(3, 5), default=original.NEIGHBORHOOD)
+    parser.add_argument("--search-days", type=int, default=original.SEARCH_DAYS)
+    parser.add_argument("--batch-size", type=int, default=original.BATCH_SIZE)
+    parser.add_argument("--missions", nargs="+", choices=mpc.MISSIONS, default=mpc.MISSIONS_TO_USE)
+    parser.add_argument("--include-tier2", action=argparse.BooleanOptionalAction, default=mpc.INCLUDE_TIER2)
+    parser.add_argument("--water-rule", choices=("qa_water", "mndwi", "and", "or"))
+    parser.add_argument("--min-mndwi", type=float)
+    parser.add_argument("--max-distance-m", type=float)
+    args = parser.parse_args()
+    for name in ("input", "output", "index", "repair_from", "continue_from"):
+        if value := getattr(args, name):
+            setattr(args, name, value.resolve())
+    args.pixel_cache = (args.pixel_cache or args.output / "native_pixel_cache.sqlite").resolve()
+    if (min(args.group_batches, args.workers, args.batch_size) < 1
+            or min(args.cache_mb, args.search_days, args.handles) < 0):
+        parser.error("Invalid worker, batch, handle, window or cache limit")
+    if (args.derive == "later" and args.water_rule) or (bool(args.repair_band) and not args.repair_from):
+        parser.error("Rules require inline derivation. Repair bands require a repair source.")
+    if (args.water_rule in ("mndwi", "and", "or")) != (args.min_mndwi is not None) or (
+        args.min_mndwi is not None and not math.isfinite(args.min_mndwi)
+    ) or (args.max_distance_m is not None and
+          (not args.water_rule or not math.isfinite(args.max_distance_m) or args.max_distance_m < 0)):
+        parser.error("Invalid MNDWI or distance rule parameters")
+    if args.repair_from and (args.bands != "all" or args.output == args.repair_from
+                             or args.output.is_relative_to(args.repair_from)):
+        parser.error("Repair requires --bands all and a separate output directory.")
+    if args.continue_from and (args.repair_from or args.bands != "all" or args.derive != "inline"
+                               or args.output.is_relative_to(args.continue_from)
+                               or args.index.is_relative_to(args.continue_from)
+                               or args.pixel_cache.is_relative_to(args.continue_from)
+                               or (args.continue_from / CONTRACT).exists()):
+        parser.error("Continuation requires an independent destination and a legacy result snapshot.")
+    paths = (args.output, args.index, args.pixel_cache)
+    if len(set(paths)) != len(paths) or any(p == args.input or p.is_relative_to(args.input) for p in paths):
+        parser.error("Inputs, output, index and pixel cache must have separate paths.")
+    mpc.load_backend()
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
+''')
+
+# ===== Embedded module: cache_v3 =====
+_load_embedded_module('cache_v3', r'''"""V3: compatible V2 sparse pixel cache, parallel reads and durable batched writes."""
+from concurrent.futures import Future
+from contextlib import closing
+from dataclasses import replace
+from queue import Queue, Empty
+from threading import Lock, Thread, local
+from time import perf_counter
+import json
+import sqlite3
+import zlib
+
+import landsat_mpc_pipeline as mpc
+from landsat_mpc_optimized_io import BandCache, timed
+from landsat_mpc_scene_reuse import group_cells, pack_grid
+
+
+class BatchedBandCache:
+    def __init__(self, path, transaction_size=16, flush_seconds=0.05):
+        self.path = path
+        self.transaction_size = transaction_size
+        self.flush_seconds = flush_seconds
+        self.queue = Queue()
+        self.local = local()
+        self.connections = []
+        self.lock = Lock()
+        with closing(sqlite3.connect(path, timeout=30)) as db:
+            BandCache(db)  # Use exactly the existing V2 table schema.
+        self.thread = Thread(target=self._writer, name="pixel-cache-writer")
+        self.thread.start()
+
+    def _reader(self):
+        if not hasattr(self.local, "reader"):
+            db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True,
+                                 timeout=30, check_same_thread=False)
+            proxy = object.__new__(BandCache)
+            proxy.db, proxy.lock = db, Lock()
+            self.local.reader = proxy
+            with self.lock:
+                self.connections.append(db)
+        return self.local.reader
+
+    def all_grids(self, key, metrics):
+        return self._reader().all_grids(key, metrics)
+
+    def values(self, key, cells, reference, legacy, metrics):
+        return self._reader().values(key, cells, reference, legacy, metrics)
+
+    def store(self, key, reference, grids, delta, metrics):
+        if not delta:
+            return
+        # Prepare per-scene payload outside the SQLite writer.
+        with timed(metrics, "pixel_cache_prepare_seconds"):
+            packed = {band: json.loads(mpc.json_text(pack_grid(grid)))
+                      for band, grid in grids.items()}
+            blocks = [(address, {label: delta[cell] for label, cell in wanted.items()})
+                      for address, wanted in group_cells(
+                          delta, replace(reference, blocks=(256, 256))).items()]
+        ack = Future()
+        with timed(metrics, "pixel_cache_write_seconds"):
+            self.queue.put((key, packed, blocks, ack))
+            ack.result()  # Never publish a scene before its cache transaction commits.
+        metrics["pixel_cache_scene_commits"] += 1
+
+    @staticmethod
+    def _merge(db, key, packed, blocks):
+        row = db.execute("SELECT grids FROM band_cache_grids WHERE scene_key=?",
+                         (key,)).fetchone()
+        grids = json.loads(row[0]) if row else {}
+        for band, grid in packed.items():
+            if grids.setdefault(band, grid) != grid:
+                raise RuntimeError(f"Native grid changed: {key}/{band}")
+        db.execute("INSERT OR REPLACE INTO band_cache_grids VALUES (?,?)",
+                   (key, mpc.json_text(grids)))
+        for address, wanted in blocks:
+            block = (key, *address)
+            row = db.execute("SELECT cells FROM band_cache_cells WHERE scene_key=? "
+                             "AND block_row=? AND block_col=?", block).fetchone()
+            cached = json.loads(zlib.decompress(row[0])) if row else {}
+            for label, bands in wanted.items():
+                values = cached.setdefault(label, {})
+                for band, value in bands.items():
+                    if values.setdefault(band, value) != value:
+                        raise RuntimeError(f"Native DN changed: {key}/{label}/{band}")
+            payload = zlib.compress(mpc.json_text(cached).encode("utf-8"), 3)
+            db.execute("INSERT OR REPLACE INTO band_cache_cells VALUES (?,?,?,?)",
+                       (*block, payload))
+
+    def _writer(self):
+        db, failure = None, None
+        try:
+            db = sqlite3.connect(self.path, timeout=30)
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+        except BaseException as error:
+            failure = error
+        try:
+            while True:
+                first = self.queue.get()
+                if first is None:
+                    return
+                jobs = [first]
+                deadline = perf_counter() + self.flush_seconds
+                closing_requested = False
+                while len(jobs) < self.transaction_size:
+                    try:
+                        item = self.queue.get(timeout=max(0, deadline - perf_counter()))
+                    except Empty:
+                        break
+                    if item is None:
+                        closing_requested = True
+                        break
+                    jobs.append(item)
+                if failure is None:
+                    try:
+                        with db:
+                            db.execute("BEGIN IMMEDIATE")
+                            for key, packed, blocks, _ in jobs:
+                                self._merge(db, key, packed, blocks)
+                    except BaseException as error:
+                        failure = error
+                for _, _, _, ack in jobs:
+                    if failure is None:
+                        ack.set_result(None)
+                    else:
+                        ack.set_exception(failure)
+                if closing_requested:
+                    return
+        finally:
+            if db is not None:
+                db.close()
+
+    def close(self):
+        # Call only after all extraction workers have joined.
+        self.queue.put(None)
+        self.thread.join()
+        for db in self.connections:
+            db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+''')
+
+# ===== Embedded module: schedule_v3 =====
+_load_embedded_module('schedule_v3', r'''"""Disk-backed deterministic record scheduling; original Parquet files are never rewritten."""
+from collections import OrderedDict, defaultdict
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+import json
+import math
+import sqlite3
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import landsat_mpc_pipeline as mpc
+import landsat_mpc_optimized as v2
+
+VERSION = 1
+SCHEDULE_COLUMNS = ("record_id", "longitude", "latitude", "date_label",
+                    "sample_timestamp_utc", "date_precision", "coordinate_crs", "sample_phase")
+
+
+def digest(value):
+    return sha256(mpc.json_text(value).encode("utf-8")).hexdigest()
+
+
+def old_batches(previous, planned, active_settings, batch_size):
+    """Freeze only checksum-verified, atomically published V2 batches."""
+    if not previous.exists():
+        return [], {}
+    marker = json.loads((previous / "run.json").read_text(encoding="utf-8"))
+    expected = dict(active_settings)
+    old = dict(marker["settings"])
+    old.pop("index", None)
+    expected.pop("index", None)
+    if old != expected:
+        raise ValueError("V2 source or science settings differ; refuse migration.")
+    inherited, covered = [], defaultdict(set)
+    for path in sorted((previous / "batches").glob("batch_*")):
+        if not path.is_dir():
+            continue
+        manifest = v2.verify_optimized_batch(path, marker["run_id"])
+        locator = manifest["source"]
+        parts = path.name.split("_")
+        if len(parts) != 3 or parts[0] != "batch":
+            raise ValueError(f"Unexpected old batch name: {path}")
+        file_no, number = map(int, parts[1:])
+        if not 1 <= file_no <= len(planned) or number < 1:
+            raise ValueError(f"Unexpected old batch locator: {path}")
+        source, detail = planned[file_no - 1]
+        first = (number - 1) * batch_size + 1
+        count = min(batch_size, detail["rows"] - first + 1)
+        if count <= 0 or locator != {**detail, "first_row": first, "input_rows": count}:
+            raise ValueError(f"Old batch source locator differs: {path}")
+        if number in covered[file_no]:
+            raise ValueError(f"Duplicate old batch: {path}")
+        covered[file_no].add(number)
+        inherited.append({"path": str(path), "run_id": marker["run_id"],
+                          "manifest_sha256": mpc.file_sha256(path / "run_manifest.json"),
+                          "file_no": file_no, "first_row": first, "input_rows": count,
+                          "rows": manifest["rows"]})
+    return inherited, dict(covered)
+
+
+def verify_inherited(entries):
+    for entry in entries:
+        path = Path(entry["path"])
+        if mpc.file_sha256(path / "run_manifest.json") != entry["manifest_sha256"]:
+            raise ValueError(f"Inherited manifest changed: {path}")
+        v2.verify_optimized_batch(path, entry["run_id"])
+
+
+def sort_key(row, tile_degrees, time_days):
+    start = row["search_start_utc"]
+    if start is None:
+        return (1, 0, 0, 0, 0, 0, 0)
+    lon, lat = row["longitude"], row["latitude"]
+    x = min(math.floor((lon + 180) / tile_degrees), math.ceil(360 / tile_degrees) - 1)
+    y = min(math.floor((lat + 90) / tile_degrees), math.ceil(180 / tile_degrees) - 1)
+    day = (start.date().toordinal() + row["search_end_utc_exclusive"].date().toordinal()) // 2
+    # Nearby dates first within a coarse spatial tile; finer cells improve COG locality.
+    return (0, x, y, day // time_days, math.floor((lon + 180) * 20),
+            math.floor((lat + 90) * 20), day)
+
+
+def build_schedule(db, planned, accepted, duplicates, covered, args, signature):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS done_files (file_no INTEGER PRIMARY KEY, rows INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS refs (
+          file_no INTEGER NOT NULL, row_no INTEGER NOT NULL, record_id TEXT,
+          invalid INTEGER NOT NULL, tile_x INTEGER NOT NULL, tile_y INTEGER NOT NULL,
+          time_bin INTEGER NOT NULL, fine_x INTEGER NOT NULL, fine_y INTEGER NOT NULL,
+          day INTEGER NOT NULL, PRIMARY KEY(file_no,row_no)
+        ) WITHOUT ROWID;
+    """)
+    saved = db.execute("SELECT value FROM meta WHERE key='signature'").fetchone()
+    if saved and saved[0] != signature:
+        raise ValueError("Schedule identity changed. Use another output directory.")
+    if not saved:
+        with db:
+            db.execute("INSERT INTO meta VALUES ('signature',?)", (signature,))
+    allowed = {p for p, _ in accepted}
+    if allowed != {p for p, _ in planned}:
+        raise ValueError("Input scan excluded files. Resolve before building V3 schedule.")
+    for file_no, (path, detail) in enumerate(planned, 1):
+        if db.execute("SELECT 1 FROM done_files WHERE file_no=?", (file_no,)).fetchone():
+            continue
+        with closing(pq.ParquetFile(path)) as source:
+            columns = [c for c in SCHEDULE_COLUMNS if c in source.schema_arrow.names]
+            first, count = 1, 0
+            # A file is atomic: no partially indexed file can survive an interruption.
+            with db:
+                for batch in source.iter_batches(batch_size=args.batch_size, columns=columns):
+                    table = pa.Table.from_batches([batch])
+                    number = (first - 1) // args.batch_size + 1
+                    if number not in covered.get(file_no, set()):
+                        rows = mpc.prepare_observations(table, args.search_days, duplicates)
+                        entries = []
+                        for offset, row in enumerate(rows):
+                            record = row["record_id"]
+                            entries.append((file_no, first + offset,
+                                            record if isinstance(record, str) else None,
+                                            *sort_key(row, args.tile_degrees, args.time_days)))
+                        db.executemany("INSERT INTO refs VALUES (?,?,?,?,?,?,?,?,?,?)", entries)
+                        count += len(entries)
+                    first += table.num_rows
+                if first - 1 != detail["rows"]:
+                    raise ValueError(f"Source row count changed: {path}")
+                expected = detail["rows"] - sum(
+                    min(args.batch_size, detail["rows"] - (n - 1) * args.batch_size)
+                    for n in covered.get(file_no, set()))
+                if count != expected:
+                    raise ValueError(f"Unexpected remaining row count: {path}")
+                db.execute("INSERT INTO done_files VALUES (?,?)", (file_no, count))
+        if file_no == 1 or file_no % 25 == 0 or file_no == len(planned):
+            mpc.progress("V3 schedule", f"Indexed source {file_no}/{len(planned)}")
+    with db:
+        db.execute("CREATE INDEX IF NOT EXISTS schedule_order ON refs "
+                   "(invalid,tile_x,tile_y,time_bin,fine_x,fine_y,day,file_no,row_no)")
+        count = db.execute("SELECT count(*) FROM refs").fetchone()[0]
+        if count != db.execute("SELECT coalesce(sum(rows),0) FROM done_files").fetchone()[0]:
+            raise RuntimeError("Schedule row count mismatch.")
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('complete',?)", (str(count),))
+    return count
+
+
+def batches(db, batch_size):
+    cursor = db.execute("SELECT file_no,row_no,record_id FROM refs ORDER BY "
+                        "invalid,tile_x,tile_y,time_bin,fine_x,fine_y,day,file_no,row_no")
+    number = 0
+    while refs := cursor.fetchmany(batch_size):
+        number += 1
+        # The source list remains in the manifest; it is the authoritative original-row mapping.
+        locator = {"file": "virtual", "first_row": 1, "input_rows": len(refs),
+                   "refs_sha256": digest(refs), "original_refs": refs}
+        yield f"batch_{number:09d}", refs, locator
+
+
+class SourceReader:
+    """Bounded whole-file Arrow LRU; gather by source then restore schedule order."""
+    def __init__(self, planned, cache_mb):
+        self.planned = planned
+        self.budget = cache_mb * 1024 * 1024
+        self.tables = OrderedDict()
+        self.bytes = 0
+
+    def load(self, file_no):
+        if file_no in self.tables:
+            self.tables.move_to_end(file_no)
+            return self.tables[file_no]
+        path, detail = self.planned[file_no - 1]
+        table = pq.read_table(path)
+        if table.num_rows != detail["rows"]:
+            raise ValueError(f"Source row count changed: {path}")
+        while self.tables and self.bytes + table.nbytes > self.budget:
+            _, old = self.tables.popitem(last=False)
+            self.bytes -= old.nbytes
+        if table.nbytes <= self.budget:
+            self.tables[file_no] = table
+            self.bytes += table.nbytes
+        return table
+
+    def gather(self, refs):
+        groups = defaultdict(list)
+        for position, (file_no, row_no, record_id) in enumerate(refs):
+            groups[file_no].append((position, row_no, record_id))
+        chunks, positions = [], []
+        for file_no, group in groups.items():
+            table = self.load(file_no).take(pa.array([r - 1 for _, r, _ in group], type=pa.int64()))
+            ids = table["record_id"].to_pylist()
+            if any((value if isinstance(value, str) else None) != expected
+                   for value, (_, _, expected) in zip(ids, group, strict=True)):
+                raise ValueError("Source record ID mismatch.")
+            chunks.append(table)
+            positions.extend(p for p, _, _ in group)
+        combined = pa.concat_tables(chunks)
+        inverse = [0] * len(refs)
+        for index, position in enumerate(positions):
+            inverse[position] = index
+        return combined.take(pa.array(inverse, type=pa.int64()))
+
+
+def plan_virtual(table, refs, args, index, duplicates, target, locator, run_id, planned):
+    batch = v2.plan(table, args, index, duplicates, target, locator, run_id, None)
+    if batch.anomalies is not None:
+        # V2 generates contiguous virtual row numbers; restore real file and row for anomalies.
+        anomalies = batch.anomalies
+        source_refs = [refs[n - 1] for n in anomalies["input_row"].to_pylist()]
+        for name, values, dtype in (
+            ("input_file", [planned[f - 1][0].name for f, _, _ in source_refs], mpc.TEXT),
+            ("input_row", [r for _, r, _ in source_refs], mpc.INT),
+        ):
+            i = anomalies.schema.get_field_index(name)
+            anomalies = anomalies.set_column(i, name, pa.array(values, type=dtype))
+        batch.anomalies = anomalies
+    batch.manifest["extractor"] = "mpc_v3"
+    return batch
+''')
+
+# ===== Embedded module: v31_utilities =====
+_load_embedded_module('v31_utilities', r'''"""Offline utilities for V3.1. These never request remote imagery."""
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+import argparse
+import json
+import sqlite3
+import tempfile
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import landsat_mpc_pipeline as mpc
+import landsat_mpc_optimized as v2
+from schedule_v3 import verify_inherited, batches
+
+UTC = timezone.utc
+TIME_RULE = "observation_time_evidence_v2"
+CLOCK_STATUSES = {"raw", "field", "reported_local"}
+PRECISION = {"hour": timedelta(hours=1), "minute": timedelta(minutes=1),
+             "second": timedelta(seconds=1)}
+OBS_TIME_COLS = ["record_id", "match_request_id", "date_label", "date_precision",
+                 "sample_date_raw", "sample_time_raw", "sample_time",
+                 "sample_time_status", "time_precision", "match_hour_local"]
+TIME_SCHEMA = pa.schema([
+    ("observation_id", pa.string()), ("request_id", pa.string()),
+    ("pair_id", pa.string()), ("product_id", pa.string()),
+    ("acquisition_utc", mpc.STAMP), ("time_rule", pa.string()), ("window_days", pa.int64()),
+    ("time_evidence", pa.string()), ("time_precision", pa.string()),
+    ("sample_time_utc_nominal", mpc.STAMP),
+    ("sample_utc_start", mpc.STAMP), ("sample_utc_end_exclusive", mpc.STAMP),
+    ("time_diff_hours_nominal", pa.float64()),
+    ("earliest_possible_delta_hours", pa.float64()),
+    ("latest_possible_delta_hours", pa.float64()),
+    ("window_status", pa.string()),
+])
+
+
+def parse_clock(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return time.fromisoformat(value.strip())
+    except ValueError:
+        return None
+
+
+def explicit_datetime(value):
+    if not isinstance(value, str) or value.strip().endswith(("-00:00", "-0000", "-00")):
+        return None
+    if "T" not in value and " " not in value:
+        return None
+    try:
+        value = datetime.fromisoformat(value.strip())
+        offset = value.utcoffset()
+        return value if offset is not None and abs(offset) <= timedelta(hours=14) else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def observation_time(row):
+    """Return nominal UTC, conservative UTC support interval, evidence and precision.
+    Local wall time is never treated as an instant without explicit offset evidence.
+    A minute/second/hour is represented by its full recorded precision interval.
+    """
+    try:
+        day = date.fromisoformat(row["date_label"])
+        if row.get("date_precision") not in {"day", "hour", "minute", "second"}:
+            raise ValueError("Unverified date")
+    except (ValueError, TypeError, KeyError):
+        return None, None, None, "unverified_date", None
+    start = datetime.combine(day, time.min, tzinfo=UTC)
+    day_bounds = (None, start - timedelta(hours=14),
+                  start + timedelta(days=1, hours=14), "calendar_day_unknown_offset", "day")
+    if row.get("sample_time_status") not in CLOCK_STATUSES:
+        return day_bounds
+    precision = row.get("time_precision")
+    clock = parse_clock(row.get("sample_time"))
+    hour = row.get("match_hour_local")
+    if clock is None or precision not in PRECISION:
+        if not isinstance(hour, int) or not 0 <= hour <= 23:
+            return day_bounds
+        clock, precision = time(hour), "hour"
+    if hour is not None and clock.hour != hour:
+        return (*day_bounds[:3], "conflicting_clock_day_fallback", "day")
+    wall = datetime.combine(day, clock.replace(tzinfo=None))
+    width = PRECISION[precision]
+    # Validate evidence before aligning an imprecise clock to its stated unit.
+    if precision == "hour":
+        aligned = wall.replace(minute=0, second=0, microsecond=0)
+    elif precision == "minute":
+        aligned = wall.replace(second=0, microsecond=0)
+    else:
+        aligned = wall.replace(microsecond=0)
+    clocks = []
+    raw_text = row.get("sample_date_raw")
+    if row.get("sample_time_status") == "raw" and isinstance(raw_text, str) and ("T" in raw_text or " " in raw_text.strip()):
+        try:
+            clocks.append(datetime.fromisoformat(raw_text.strip()).replace(tzinfo=None))
+        except ValueError:
+            pass
+    raw_clock_check = parse_clock(row.get("sample_time_raw"))
+    if raw_clock_check is not None:
+        clocks.append(datetime.combine(day, raw_clock_check.replace(tzinfo=None)))
+    if aligned != wall:
+        if not clocks or not all(aligned <= c < aligned + width for c in clocks):
+            return (*day_bounds[:3], "unaligned_clock_day_fallback", "day")
+        wall = aligned
+    elif any(not wall <= c < wall + width for c in clocks):
+        return (*day_bounds[:3], "conflicting_clock_day_fallback", "day")
+    candidates = []
+    raw_date = explicit_datetime(row.get("sample_date_raw"))
+    if raw_date is not None and row.get("sample_time_status") == "raw":
+        candidates.append(raw_date)
+    raw_text = row.get("sample_time_raw")
+    raw_clock = parse_clock(raw_text)
+    if (raw_clock is not None and raw_clock.utcoffset() is not None
+            and isinstance(raw_text, str)
+            and not raw_text.strip().endswith(("-00:00", "-0000", "-00"))):
+        candidates.append(datetime.combine(day, raw_clock))
+    verified = []
+    for raw in candidates:
+        offset = raw.utcoffset()
+        if (offset is None or abs(offset) > timedelta(hours=14)
+                or not wall <= raw.replace(tzinfo=None) < wall + width):
+            return (*day_bounds[:3], "conflicting_offset_day_fallback", "day")
+        verified.append(offset)
+    if verified and len(set(verified)) == 1:
+        nominal = wall.replace(tzinfo=timezone(verified[0])).astimezone(UTC)
+        return nominal, nominal, nominal + width, "explicit_offset", precision
+    if verified:
+        return (*day_bounds[:3], "conflicting_offset_day_fallback", "day")
+    wall_as_label = wall.replace(tzinfo=UTC)
+    return (None, wall_as_label - timedelta(hours=14),
+            wall_as_label + width + timedelta(hours=14),
+            "local_clock_unknown_offset", precision)
+
+
+def compare_time(row, pair, days=10):
+    nominal, lo, hi, evidence, precision = observation_time(row)
+    instant = pair["acquisition_utc"]
+    if not isinstance(instant, datetime) or instant.utcoffset() is None:
+        raise ValueError("Candidate acquisition lacks UTC offset.")
+    instant = instant.astimezone(UTC)
+    earliest = (instant - hi).total_seconds() / 3600 if hi is not None else None
+    latest = (instant - lo).total_seconds() / 3600 if lo is not None else None
+    delta = (instant - nominal).total_seconds() / 3600 if nominal is not None else None
+    margin = days * 24
+    # Treat the bounds conservatively at equality; never silently delete candidates.
+    if earliest is None:
+        status = "unknown"
+    elif earliest >= margin or latest < -margin:
+        status = "outside"
+    elif earliest >= -margin and latest <= margin:
+        status = "definite_inside"
+    else:
+        status = "possible_inside"
+    request_id = bytes(row["match_request_id"]).hex()
+    if request_id != pair["record_id"]:
+        raise ValueError("Observation/request identity mismatch.")
+    return {"observation_id": row["record_id"], "request_id": request_id,
+            "pair_id": pair["pair_id"], "product_id": pair["product_id"],
+            "acquisition_utc": instant, "time_rule": TIME_RULE, "window_days": days,
+            "time_evidence": evidence, "time_precision": precision,
+            "sample_time_utc_nominal": nominal, "sample_utc_start": lo,
+            "sample_utc_end_exclusive": hi, "time_diff_hours_nominal": delta,
+            "earliest_possible_delta_hours": earliest, "latest_possible_delta_hours": latest,
+            "window_status": status}
+
+
+def input_manifest(paths):
+    result, seen_paths, seen_hashes = [], set(), set()
+    for path in paths:
+        path = Path(path).resolve()
+        key = str(path).casefold()
+        if key in seen_paths:
+            raise ValueError(f"Repeated input file: {path}")
+        checksum = mpc.file_sha256(path)
+        if checksum in seen_hashes:
+            raise ValueError(f"Duplicate input content: {path}")
+        seen_paths.add(key)
+        seen_hashes.add(checksum)
+        result.append({"path":str(path),"sha256":checksum,"bytes":path.stat().st_size})
+    return result
+
+
+def time_recheck(pair_files, observation_files, output, days=10):
+    """Disk-backed candidate lookup; bounded Parquet chunks, read-only source data.
+    Output is a sidecar per original observation x candidate pair, not a new image extraction.
+    """
+    output = Path(output).resolve()
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if type(days) is not int or days < 0:
+        raise ValueError("days must be a nonnegative integer.")
+    if output.suffix.lower() == ".parquet":
+        raise ValueError("V3.2 time-recheck --output must be a new directory (atomic table + manifest).")
+    pair_specs = input_manifest(pair_files)
+    obs_specs = input_manifest(observation_files)
+    pair_files = [Path(s["path"]) for s in pair_specs]
+    observation_files = [Path(s["path"]) for s in obs_specs]
+    stats = Counter()
+    with tempfile.TemporaryDirectory(prefix="time-recheck-", dir=output.parent) as temporary:
+        tmp = Path(temporary)
+        ready = tmp / "ready"
+        ready.mkdir()
+        with closing(sqlite3.connect(tmp / "pairs.sqlite")) as db:
+            db.execute("CREATE TABLE pairs (request TEXT, pair TEXT PRIMARY KEY, "
+                       "product TEXT, acquired TEXT NOT NULL) WITHOUT ROWID")
+            for path in pair_files:
+                with closing(pq.ParquetFile(path)) as pf:
+                    for batch in pf.iter_batches(batch_size=16384,
+                        columns=["record_id", "pair_id", "product_id", "acquisition_utc"]):
+                        rows = batch.to_pylist()
+                        with db:
+                            db.executemany("INSERT INTO pairs VALUES (?,?,?,?)",
+                                [(r["record_id"], r["pair_id"], r["product_id"],
+                                  r["acquisition_utc"].isoformat()) for r in rows])
+                        stats["candidate_pairs"] += len(rows)
+            db.execute("CREATE INDEX pairs_request ON pairs(request)")
+            # Unique matched observation and unique candidate pair imply a unique composite key.
+            db.execute("CREATE TABLE joined_observations (id TEXT PRIMARY KEY NOT NULL, request TEXT NOT NULL) WITHOUT ROWID")
+            db.commit()
+            with pq.ParquetWriter(ready / "time_pairs.parquet", TIME_SCHEMA, compression="zstd") as writer:
+                for path in observation_files:
+                    with closing(pq.ParquetFile(path)) as pf:
+                        for batch in pf.iter_batches(batch_size=4096, columns=OBS_TIME_COLS):
+                            rows = batch.to_pylist()
+                            ids = sorted({bytes(r["match_request_id"]).hex() for r in rows
+                                          if r["match_request_id"] is not None})
+                            by_request = defaultdict(list)
+                            for i in range(0, len(ids), 500):
+                                group = ids[i:i+500]
+                                sql = "SELECT request,pair,product,acquired FROM pairs WHERE request IN (" + ",".join("?" for _ in group) + ")"
+                                for req, pair, product, acquired in db.execute(sql, group):
+                                    by_request[req].append({"record_id": req, "pair_id": pair,
+                                        "product_id": product, "acquisition_utc": datetime.fromisoformat(acquired)})
+                            out = []
+                            for row in rows:
+                                stats["observations_scanned"] += 1
+                                req = bytes(row["match_request_id"]).hex() if row["match_request_id"] is not None else None
+                                if not by_request.get(req):
+                                    stats["no_pair_in_selected_files"] += 1
+                                    continue
+                                obs_id = row["record_id"]
+                                if not isinstance(obs_id, str) or not obs_id.strip():
+                                    raise ValueError("Matched observation lacks a valid record ID.")
+                                try:
+                                    db.execute("INSERT INTO joined_observations VALUES (?,?)", (obs_id, req))
+                                except sqlite3.IntegrityError as error:
+                                    raise ValueError(f"Duplicate or conflicting observation ID: {obs_id}") from error
+                                stats["observations_joined"] += 1
+                                for pair in by_request[req]:
+                                    result = compare_time(row, pair, days)
+                                    stats["pairs_written"] += 1
+                                    stats["window:" + result["window_status"]] += 1
+                                    stats["evidence:" + result["time_evidence"]] += 1
+                                    out.append(result)
+                                    if len(out) >= 16384:
+                                        writer.write_table(pa.Table.from_pylist(out, schema=TIME_SCHEMA))
+                                        out.clear()
+                            if out:
+                                writer.write_table(pa.Table.from_pylist(out, schema=TIME_SCHEMA))
+                            db.commit()
+        result_path = ready / "time_pairs.parquet"
+        with closing(pq.ParquetFile(result_path)) as check:
+            if check.metadata.num_rows != stats["pairs_written"] or not check.schema_arrow.equals(TIME_SCHEMA):
+                raise RuntimeError("Time sidecar row count or schema mismatch.")
+        for spec in pair_specs + obs_specs:
+            if mpc.file_sha256(Path(spec["path"])) != spec["sha256"]:
+                raise ValueError(f"Time recheck input changed during execution: {spec['path']}")
+        contract = {"rule": TIME_RULE, "days":days, "candidate_inputs":pair_specs,
+                    "observation_inputs":obs_specs, "unknown_offset_bound_hours":14,
+                    "window": "inclusive +/- days; sample time interval half-open",
+                    "unique_key":["observation_id","pair_id"]}
+        from schedule_v3 import digest
+        mpc.save_json(ready / "time_recheck_manifest.json", {
+            "run_id":digest(contract)[:24], "contract":contract, "counts":dict(stats),
+            "output":{"file":result_path.name,"rows":stats["pairs_written"],
+                      "sha256":mpc.file_sha256(result_path)}})
+        ready.rename(output)
+    return dict(stats)
+
+
+def checked_union(root):
+    """Require a completed V3 queue; validate old/new manifests and schedule identity."""
+    root = Path(root).resolve()
+    read = lambda p: json.loads(p.read_text(encoding="utf-8"))
+    marker, migration, summary = (read(root / f) for f in
+        ("run.json", "migration.json", "run_summary.json"))
+    if marker["run_id"] != summary["run_id"]:
+        raise ValueError("Run summary identity mismatch.")
+    from schedule_v3 import digest
+    if marker["settings"]["migration_sha256"] != digest(migration):
+        raise ValueError("Migration digest mismatch.")
+    verify_inherited(migration["inherited"])
+    old = [(Path(e["path"]), read(Path(e["path"]) / "run_manifest.json"))
+           for e in migration["inherited"]]
+    new = []
+    settings = marker["settings"]["science"]
+    with closing(sqlite3.connect((root / "schedule.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        complete = db.execute("SELECT value FROM meta WHERE key='complete'").fetchone()
+        if not complete or int(complete[0]) != summary["v3_input_rows"]:
+            raise ValueError("Schedule incomplete.")
+        for name, refs, locator in batches(db, settings["batch_size"]):
+            path = root / "batches" / name
+            manifest = v2.verify_optimized_batch(path, marker["run_id"])
+            locator["original_refs"] = [list(r) for r in refs]
+            if manifest["source"] != locator:
+                raise ValueError(f"Virtual batch identity differs: {name}")
+            # Retain compact metadata only: original_refs may contain tens of millions of rows.
+            new.append((path, {"rows": manifest["rows"], "source": {
+                "input_rows": manifest["source"]["input_rows"]},
+                "run_id": manifest["run_id"]}))
+    if {p.name for p, _ in new} != {p.name for p in (root / "batches").glob("batch_*") if p.is_dir()}:
+        raise ValueError("Unexpected or missing new batch.")
+    old_count = sum(m["source"]["input_rows"] for _, m in old)
+    new_count = sum(m["source"]["input_rows"] for _, m in new)
+    if (old_count != summary["inherited_input_rows"] or new_count != summary["v3_input_rows"]
+            or len(old) != summary["inherited_batches"] or len(new) != summary["v3_batches"]
+            or old_count + new_count != sum(f["rows"] for f in settings["source_files"])):
+        raise ValueError("Union coverage mismatch.")
+    return marker, migration, old + new
+
+
+def export_union(root, output):
+    """Stream verified V2/V3 Parquet tables into a new, atomically published directory."""
+    output = Path(output).resolve()
+    if output.exists():
+        raise FileExistsError(output)
+    marker, migration, parts = checked_union(root)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    stats = {}
+    with tempfile.TemporaryDirectory(prefix="union-", dir=output.parent) as temporary:
+        stage = Path(temporary) / "ready"
+        stage.mkdir()
+        names = sorted({name for _, m in parts for name in m["rows"]})
+        for name in names:
+            inputs = [(p / (name + ".parquet"), m["rows"][name])
+                      for p, m in parts if name in m["rows"]]
+            schema = pq.read_schema(inputs[0][0])
+            expected = sum(n for _, n in inputs)
+            with pq.ParquetWriter(stage / (name + ".parquet"), schema, compression="zstd") as writer:
+                for path, n in inputs:
+                    with closing(pq.ParquetFile(path)) as pf:
+                        if pf.metadata.num_rows != n or not pf.schema_arrow.equals(schema):
+                            raise ValueError(f"Schema or count mismatch: {path}")
+                        for batch in pf.iter_batches(batch_size=32768):
+                            writer.write_batch(batch)
+            file = stage / (name + ".parquet")
+            with closing(pq.ParquetFile(file)) as check:
+                if check.metadata.num_rows != expected:
+                    raise ValueError(f"Export count mismatch: {name}")
+            stats[name] = {"rows": expected, "sha256": mpc.file_sha256(file)}
+        from v32_support import export_provenance
+        mapping = export_provenance(marker, migration, parts, stage)
+        mpc.save_json(stage / "union_manifest.json", {"run_id": marker["run_id"],
+            "tables": stats, "batches": len(parts), "migration": migration,
+            "source_mapping": mapping, "run_settings":marker["settings"],
+            "note": "Original candidate pairs retained; repair and time sidecars are separate."})
+        stage.rename(output)
+    return stats
+
+
+def repair_inventory(root, output):
+    """Export verifiable repair requests; does NOT execute imagery retrieval or patch data."""
+    output = Path(output).resolve()
+    if output.exists():
+        raise FileExistsError(output)
+    marker, migration, parts = checked_union(root)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    inherited = {str(Path(e["path"]).resolve()): e for e in migration["inherited"]}
+    legacy_by_batch = defaultdict(list)
+    ledger = migration.get("legacy_failure_ledger")
+    if ledger:
+        path = Path(ledger["path"])
+        if mpc.file_sha256(path) != ledger["sha256"]:
+            raise ValueError("Legacy failure ledger changed.")
+        old_marker = json.loads((path.parent / "run.json").read_text(encoding="utf-8"))
+        for line in path.read_text(encoding="utf-8").splitlines():
+            issue = json.loads(line)
+            if issue["run_id"] != old_marker["run_id"]:
+                raise ValueError("Legacy failure ledger run mismatch.")
+            legacy_by_batch[issue["batch"]].append(issue)
+    counts = Counter()
+    with tempfile.TemporaryDirectory(prefix="repair-inventory-", dir=output.parent) as temporary:
+        pending = Path(temporary) / "repair.jsonl"
+        with pending.open("w", encoding="utf-8") as writer:
+            for path, compact in parts:
+                manifest = json.loads((path / "run_manifest.json").read_text(encoding="utf-8"))
+                locator = manifest["source"]
+                ref_by_id = {r[2]: [r[0], r[1]] for r in locator.get("original_refs", [])
+                             if r[2] is not None}
+                entries = [("band", json.loads(line)) for line in
+                           (path / v2.ISSUES).read_text(encoding="utf-8").splitlines()]
+                if str(path.resolve()) in inherited and manifest.get("legacy_source"):
+                    entries.extend(("legacy_scene", issue) for issue in legacy_by_batch[path.name])
+                for kind, issue in entries:
+                    for pair in issue["pairs"]:
+                        target = {"kind": kind, "source_batch": str(path),
+                            "source_run_id": manifest["run_id"],
+                            "source_locator": {k: v for k, v in locator.items() if k != "original_refs"},
+                            "original_ref": ref_by_id.get(pair["record_id"]),
+                            "scene_key": issue["scene_key"], "product_id": issue["product_id"],
+                            "asset_id": issue["asset_id"], "record_id": pair["record_id"],
+                            "pair_id": pair["pair_id"], "pixel_ids": pair.get("pixel_ids"),
+                            "bands": list(mpc.SAMPLE_BANDS) if kind == "legacy_scene" else [issue["error"]["band"]],
+                            "error": issue["error"]}
+                        writer.write(mpc.json_text(target) + "\n")
+                        counts[kind] += 1
+        pending.rename(output)
+    return dict(counts)
+
+
+def utility_main(argv):
+    parser = argparse.ArgumentParser(description="V3.1 offline utilities; no remote imagery")
+    sub = parser.add_subparsers(dest="operation", required=True)
+    p = sub.add_parser("time-recheck")
+    p.add_argument("--pairs", type=Path, nargs="+", required=True)
+    p.add_argument("--observations", type=Path, nargs="+", required=True)
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--days", type=int, default=10)
+    for command in ("export-union", "repair-inventory"):
+        p = sub.add_parser(command)
+        p.add_argument("--queue-output", type=Path, required=True)
+        p.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args(argv)
+    if args.operation == "time-recheck":
+        if args.days < 0:
+            parser.error("--days must be nonnegative")
+        result = time_recheck(args.pairs, args.observations, args.output, args.days)
+    elif args.operation == "export-union":
+        result = export_union(args.queue_output, args.output)
+    else:
+        result = repair_inventory(args.queue_output, args.output)
+    print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+''')
+
+# ===== Embedded module: v32_support =====
+_load_embedded_module('v32_support', r'''"""V3.2 recovery and independent provenance helpers."""
+from collections import defaultdict
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+import json
+import sqlite3
+import uuid
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import landsat_mpc_pipeline as mpc
+
+
+def check_database(path, required_tables):
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30)) as db:
+        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise RuntimeError(f"SQLite integrity check failed: {path}")
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not set(required_tables) <= tables:
+            raise RuntimeError(f"Snapshot tables missing: {path}")
+
+
+def quarantine(path):
+    """Preserve abandoned files instead of deleting or opening incomplete snapshots."""
+    tag = uuid.uuid4().hex
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        item = Path(str(path) + suffix)
+        if item.exists():
+            item.rename(item.with_name(item.name + ".abandoned-" + tag))
+
+
+def recover_snapshot(source, target):
+    """A completion marker precedes promotion; existing live snapshots are never rebuilt."""
+    source, target = Path(source).resolve(), Path(target).resolve()
+    temporary = target.with_suffix(".pending.sqlite")
+    marker = target.with_suffix(".snapshot.json")
+    required = ("tiles", "index_info") if target.name == "catalog.sqlite" else (
+        "scene_grids", "scene_cells", "band_cache_grids", "band_cache_cells")
+    expected = {"source": str(source), "target": str(target), "version": 1}
+    if target.exists():
+        if not marker.is_file():
+            raise RuntimeError(f"Existing active cache lacks snapshot marker: {target}")
+        info = json.loads(marker.read_text(encoding="utf-8"))
+        if any(info.get(k) != v for k, v in expected.items()):
+            raise ValueError("Snapshot origin differs.")
+        # The active database changes as matching proceeds, so its initial hash is not
+        # a valid resume checksum. Check SQLite integrity and required schema instead.
+        check_database(target, required)
+        if temporary.exists():
+            quarantine(temporary)
+        return
+    if marker.exists():
+        info = json.loads(marker.read_text(encoding="utf-8"))
+        if any(info.get(k) != v for k, v in expected.items()):
+            raise ValueError("Interrupted snapshot origin differs.")
+        if temporary.is_file() and mpc.file_sha256(temporary) == info.get("initial_sha256"):
+            try:
+                check_database(temporary, required)
+            except (RuntimeError, sqlite3.DatabaseError):
+                pass
+            else:
+                temporary.rename(target)
+                return
+        quarantine(marker)
+    if temporary.exists() or any(Path(str(temporary) + s).exists() for s in ("-wal", "-shm", "-journal")):
+        quarantine(temporary)
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=30)) as src:
+        with closing(sqlite3.connect(temporary)) as dest:
+            src.backup(dest, pages=1024, sleep=0.05)
+            dest.execute("PRAGMA journal_mode=DELETE")
+    check_database(temporary, required)
+    mpc.save_json(marker, {**expected, "initial_sha256": mpc.file_sha256(temporary),
+                           "created_utc": datetime.now(timezone.utc).isoformat()})
+    temporary.rename(target)
+
+
+PROVENANCE_SCHEMA = pa.schema([
+    ("source_file_no", pa.int64()), ("source_file", pa.string()),
+    ("source_sha256", pa.string()), ("source_row", pa.int64()),
+    ("record_id", pa.string()), ("batch", pa.string()), ("run_id", pa.string()),
+    ("origin", pa.string())
+])
+
+
+def export_provenance(marker, migration, parts, stage):
+    """One row for EVERY original input row, including rejected/duplicate records.
+    Verify disjoint complete coverage against the original source files, not just counts.
+    All temporary mapping state is disk-backed.
+    """
+    specs = marker["settings"]["science"]["source_files"]
+    inherited = {str(Path(e["path"]).resolve()): e for e in migration["inherited"]}
+    ranges = defaultdict(list)
+    path = stage / "source_mapping.parquet"
+    total = 0
+    db_path = stage / "provenance_work.sqlite"
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("CREATE TABLE refs (file_no INTEGER, row_no INTEGER, record_id TEXT, "
+                   "batch TEXT NOT NULL, run_id TEXT NOT NULL, PRIMARY KEY(file_no,row_no)) WITHOUT ROWID")
+        for part, _ in parts:
+            manifest = json.loads((part / "run_manifest.json").read_text(encoding="utf-8"))
+            locator = manifest["source"]
+            old = inherited.get(str(part.resolve()))
+            if old is not None:
+                f, first, count = old["file_no"], old["first_row"], old["input_rows"]
+                if not 1 <= f <= len(specs) or count < 1 or first < 1 or first + count - 1 > specs[f-1]["rows"]:
+                    raise ValueError("Inherited source range invalid.")
+                if locator != {**{k: specs[f-1][k] for k in ("file","sha256","rows")},
+                               "first_row": first, "input_rows": count}:
+                    raise ValueError("Inherited locator differs from source specification.")
+                ranges[f].append((first, first + count, part.name, manifest["run_id"]))
+            else:
+                refs = locator["original_refs"]
+                if len(refs) != locator["input_rows"]:
+                    raise ValueError("Virtual locator length mismatch.")
+                with db:
+                    for f, row, record in refs:
+                        if not 1 <= f <= len(specs) or not 1 <= row <= specs[f-1]["rows"]:
+                            raise ValueError("Virtual source row out of range.")
+                        db.execute("INSERT INTO refs VALUES (?,?,?,?,?)",
+                                   (f,row,record,part.name,manifest["run_id"]))
+        with pq.ParquetWriter(path, PROVENANCE_SCHEMA, compression="zstd") as writer:
+            for f, spec in enumerate(specs, 1):
+                source = Path(spec["path"])
+                if mpc.file_sha256(source) != spec["sha256"]:
+                    raise ValueError(f"Original source changed: {source}")
+                spans = sorted(ranges[f])
+                for a,b in zip(spans,spans[1:]):
+                    if a[1] > b[0]:
+                        raise ValueError("Inherited source ranges overlap.")
+                old_index = 0
+                with closing(db.execute("SELECT row_no,record_id,batch,run_id FROM refs "
+                                        "WHERE file_no=? ORDER BY row_no", (f,))) as cursor:
+                    next_ref = next(cursor, None)
+                    row_no = 0
+                    with closing(pq.ParquetFile(source)) as pf:
+                        for batch in pf.iter_batches(batch_size=32768, columns=["record_id"]):
+                            output = []
+                            for record in batch.column(0).to_pylist():
+                                row_no += 1
+                                record = record if isinstance(record,str) else None
+                                while old_index < len(spans) and spans[old_index][1] <= row_no:
+                                    old_index += 1
+                                span = spans[old_index] if old_index < len(spans) else None
+                                in_old = span is not None and span[0] <= row_no < span[1]
+                                in_new = next_ref is not None and next_ref[0] == row_no
+                                if in_old == in_new:
+                                    raise ValueError(f"Missing/overlapping coverage: {source}:{row_no}")
+                                if in_old:
+                                    batch_name, run_id, origin = span[2], span[3], "inherited"
+                                else:
+                                    if next_ref[1] != record:
+                                        raise ValueError(f"Source record ID differs: {source}:{row_no}")
+                                    batch_name, run_id, origin = next_ref[2], next_ref[3], "virtual"
+                                    next_ref = next(cursor,None)
+                                output.append({"source_file_no":f,"source_file":str(source),
+                                    "source_sha256":spec["sha256"],"source_row":row_no,"record_id":record,
+                                    "batch":batch_name,"run_id":run_id,"origin":origin})
+                            writer.write_table(pa.Table.from_pylist(output,schema=PROVENANCE_SCHEMA))
+                    if row_no != spec["rows"] or next_ref is not None:
+                        raise ValueError(f"Source row count differs: {source}")
+                if mpc.file_sha256(source) != spec["sha256"]:
+                    raise ValueError(f"Original source changed during export: {source}")
+                total += row_no
+    db_path.unlink()
+    with closing(pq.ParquetFile(path)) as check:
+        if check.metadata.num_rows != total or not check.schema_arrow.equals(PROVENANCE_SCHEMA):
+            raise RuntimeError("Provenance output failed verification.")
+    return {"rows":total,"sha256":mpc.file_sha256(path)}
+''')
+
+# ===== V3 entry point and configuration =====
+"""MPC V3 isolated runner. Nothing runs without the explicit --execute flag."""
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from time import perf_counter
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+
+import landsat_mpc_pipeline as mpc
+import landsat_mpc_optimized as v2
+from landsat_mpc_optimized_io import Catalog, RasterAccess
+from cache_v3 import BatchedBandCache
+from schedule_v3 import (VERSION, SourceReader, batches, build_schedule, digest,
+                         old_batches, plan_virtual, verify_inherited)
+
+QUEUES = {"ph_alk": "mpc_hourly_ph_alk", "other_only": "mpc_hourly_other"}
+REQUESTS = ROOT / "hourly_tables_20261202" / "hourly_tables_20261202" / "requests"
+V2_INDEX = ROOT / "mpc_landsat_catalog_v2.sqlite"
+V2_PIXELS = ROOT / "hourly_pixel_cache_v2.sqlite"
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def immutable_json(path, data):
+    if path.exists():
+        if read_json(path) != data:
+            raise ValueError(f"Immutable contract differs: {path}")
+    else:
+        mpc.save_json(path, data)
+
+
+def refuse_live_v2():
+    # Migration must be explicitly scheduled after V2 stops; this code never stops it.
+    command = ("Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\" | "
+               "Where-Object { $_.CommandLine -match "
+               "'run_mpc_optimized_server\\.py|landsat_mpc_optimized\\.py|run_mpc_with_log|landsat_mpc_scene_reuse\\.py' } | "
+               "Select-Object -ExpandProperty ProcessId")
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                            capture_output=True, text=True, check=True, timeout=30)
+    if result.stdout.strip():
+        raise RuntimeError("Existing MPC process is running. V3 refuses migration; no process was stopped.")
+
+
+def snapshot(source, target):
+    from v32_support import recover_snapshot
+    recover_snapshot(source, target)
+
+
+def args_for_queue(cli, queue, data):
+    args = argparse.Namespace(**vars(cli))
+    base_marker = read_json(ROOT / "mpc_hourly_ph_alk_v2" / "run.json")
+    settings = base_marker["settings"]
+    for name in ("batch_size", "search_days", "size", "missions", "include_tier2",
+                 "water_rule", "min_mndwi", "max_distance_m"):
+        setattr(args, name, settings[name])
+    args.input = REQUESTS / queue
+    args.output = data / queue
+    args.index = data / "catalog.sqlite"
+    args.pixel_cache = data / "pixels.sqlite"
+    args.mode, args.bands, args.derive = "all", "all", "inline"
+    args.no_head, args.lazy_catalog, args.attempts = False, True, 2
+    return args, settings
+
+
+def run_queue(cli, queue, data):
+    args, base = args_for_queue(cli, queue, data)
+    previous = ROOT / (QUEUES[queue] + "_v2")
+    folders = args.output / "batches"
+    folders.mkdir(parents=True, exist_ok=True)
+    started = perf_counter()
+    planned, errors = mpc.input_plan(args.input)
+    if errors:
+        raise RuntimeError(f"Input preflight errors: {errors[:5]}")
+    specs = [{"path": str(path), **detail} for path, detail in planned]
+    with closing(sqlite3.connect(args.index, timeout=30)) as catalog_db:
+        index = Catalog(catalog_db, mpc.INDEX_TILE_DEGREES, mpc.MAX_INDEX_PAGES,
+                        True, lazy=True)
+        expected = {**base, "index": str(args.index), "index_id": index.identity,
+                    "source_files": specs}
+        if index.identity != base["index_id"]:
+            raise ValueError("Catalog snapshot identity differs from V2.")
+        migration_path = args.output / "migration.json"
+        if migration_path.exists():
+            migration = read_json(migration_path)
+            verify_inherited(migration["inherited"])
+            # If V2 has published additional batches since freezing, refuse overlap.
+            live, _ = old_batches(previous, planned, expected, args.batch_size)
+            if live != migration["inherited"]:
+                raise RuntimeError("V2 results changed after migration; use a new V3 output.")
+            inherited = migration["inherited"]
+        else:
+            inherited, _ = old_batches(previous, planned, expected, args.batch_size)
+            ledger = ROOT / QUEUES[queue] / "failed_scenes.jsonl"
+            migration = {"inherited": inherited,
+                         "legacy_failure_ledger": {"path": str(ledger),
+                             "sha256": mpc.file_sha256(ledger)} if ledger.exists() else None}
+            immutable_json(migration_path, migration)
+        covered = {}
+        for entry in inherited:
+            covered.setdefault(entry["file_no"], set()).add(
+                (entry["first_row"] - 1) // args.batch_size + 1)
+        settings = {"science": expected, "schedule_version": VERSION,
+                    "tile_degrees": args.tile_degrees, "time_days": args.time_days,
+                    "migration_sha256": digest(migration), "bands": "all", "derive": "inline"}
+        run_id = digest(settings)[:24]
+        immutable_json(args.output / "run.json", {"run_id": run_id, "settings": settings})
+
+        # Reuse V2 global duplicate scan only after the original signature is checked by V2.
+        scan = args.output / "input_id_scan.json"
+        old_scan = previous / scan.name
+        if not scan.exists() and old_scan.exists():
+            immutable_json(scan, read_json(old_scan))
+        accepted, duplicates = mpc.reuse_or_scan_ids(planned, errors, args.output)
+        if errors:
+            raise RuntimeError(f"Input ID preflight errors: {errors[:5]}")
+        reader = SourceReader(planned, args.input_cache_mb)
+        raster = RasterAccess(args)
+        totals, metrics = Counter(), Counter()
+        seen = set()
+        finished_rows = 0
+        fresh_batches = 0
+        capped = False
+        try:
+            with closing(sqlite3.connect(args.output / "schedule.sqlite", timeout=30)) as schedule:
+                schedule.execute("PRAGMA journal_mode=WAL")
+                schedule.execute("PRAGMA synchronous=FULL")
+                remaining = build_schedule(schedule, planned, accepted, duplicates, covered,
+                                           args, digest(settings))
+                inherited_rows = sum(e["input_rows"] for e in inherited)
+                if remaining + inherited_rows != sum(d["rows"] for _, d in planned):
+                    raise RuntimeError("Inherited and scheduled coverage does not reconcile.")
+                mpc.progress("V3", f"Inherited {inherited_rows}, scheduled {remaining} input rows.")
+                with (BatchedBandCache(args.pixel_cache, args.transaction_scenes,
+                                       args.flush_ms / 1000) as cache,
+                      ThreadPoolExecutor(max_workers=args.workers) as pool):
+                    group = []
+
+                    def account(manifest):
+                        nonlocal finished_rows
+                        finished_rows += manifest["source"]["input_rows"]
+                        totals.update(manifest["rows"])
+                        metrics.update(manifest.get("raster_metrics", {}))
+
+                    def flush():
+                        nonlocal fresh_batches
+                        if group:
+                            for manifest in v2.extract(group, None, args, cache, raster, pool):
+                                account(manifest)
+                                fresh_batches += 1
+                            group.clear()
+
+                    for name, refs, locator in batches(schedule, args.batch_size):
+                        # JSON arrays rather than Python tuples keep resume comparisons stable.
+                        locator = {**locator, "original_refs": [list(r) for r in refs]}
+                        target = folders / name
+                        if not target.exists() and args.max_batches is not None and fresh_batches + len(group) >= args.max_batches:
+                            capped = True
+                            break
+                        seen.add(name)
+                        if target.exists():
+                            manifest = v2.verify_optimized_batch(target, run_id)
+                            if manifest["source"] != locator:
+                                raise ValueError(f"Virtual batch identity changed: {name}")
+                            account(manifest)
+                            continue
+                        table = reader.gather(refs)
+                        group.append(plan_virtual(table, refs, args, index, duplicates, target,
+                                                  locator, run_id, planned))
+                        if len(group) >= args.group_batches or (args.max_batches is not None
+                                and fresh_batches + len(group) >= args.max_batches):
+                            flush()
+                    flush()
+                actual = {p.name for p in folders.glob("batch_*") if p.is_dir()}
+                if actual != seen or finished_rows > remaining or (not capped and finished_rows != remaining):
+                    raise RuntimeError("Published V3 batch coverage does not reconcile.")
+            verify_inherited(inherited)
+            # Keep V2 and V3 outputs separate; this manifest is the union contract.
+            summary = {"run_id": run_id, "complete": not capped,
+                           "new_batches_this_invocation":fresh_batches,
+                           "remaining_input_rows":remaining-finished_rows, "inherited_batches": len(inherited),
+                           "inherited_input_rows": inherited_rows, "v3_batches": len(seen),
+                           "v3_input_rows": finished_rows, "v3_output_rows": dict(totals),
+                           "v3_raster_metrics": dict(metrics), "stac_metrics": dict(index.metrics),
+                           "wall_seconds": perf_counter() - started,
+                           "legacy_failure_ledger": migration["legacy_failure_ledger"],
+                           "note": "Inherited band failures remain separate repair tasks."}
+            mpc.save_json(args.output / "progress_summary.json", summary)
+            if not capped:
+                mpc.save_json(args.output / "run_summary.json", summary)
+        finally:
+            raster.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--execute", action="store_true", help="Explicitly authorize matching.")
+    parser.add_argument("--queue", choices=("ph_alk", "other_only", "both"), default="ph_alk")
+    parser.add_argument("--group-batches", type=int, default=8)
+    parser.add_argument("--max-batches", type=int, help="At most this many NEW published batches in one queue invocation.")
+    parser.add_argument("--stall-seconds", type=int, default=300, help="Log pending products after this long without a completed scene; 0 disables.")
+    parser.add_argument("--workers", type=int, default=24)
+    parser.add_argument("--transaction-scenes", type=int, default=16)
+    parser.add_argument("--flush-ms", type=int, default=50)
+    parser.add_argument("--cache-mb", type=int, default=1024)
+    parser.add_argument("--handles", type=int, default=32)
+    parser.add_argument("--input-cache-mb", type=int, default=4096)
+    parser.add_argument("--tile-degrees", type=float, default=1.0)
+    parser.add_argument("--time-days", type=int, default=16)
+    cli = parser.parse_args()
+    if not cli.execute:
+        parser.error("Matching is disabled unless --execute is explicitly supplied.")
+    if (min(cli.group_batches, cli.workers, cli.transaction_scenes, cli.flush_ms,
+            cli.cache_mb, cli.input_cache_mb, cli.time_days) < 1
+            or not 0.05 <= cli.tile_degrees <= 5 or cli.handles < 0):
+        parser.error("Invalid tuning parameters.")
+    if cli.stall_seconds < 0 or (cli.max_batches is not None and (cli.max_batches < 1 or cli.queue == "both")):
+        parser.error("--max-batches requires a positive count and one queue; stall seconds must be nonnegative.")
+    refuse_live_v2()
+    mpc.load_backend()
+    data = HERE / "data_v32"
+    data.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(data / "v3_writer.sqlite", timeout=0)) as guard:
+        guard.execute("BEGIN IMMEDIATE")
+        refuse_live_v2()
+        snapshot(V2_INDEX, data / "catalog.sqlite")
+        snapshot(V2_PIXELS, data / "pixels.sqlite")
+        for queue in (QUEUES if cli.queue == "both" else (cli.queue,)):
+            run_queue(cli, queue, data)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in {"time-recheck", "export-union", "repair-inventory"}:
+        from v31_utilities import utility_main
+        utility_main(sys.argv[1:])
+    else:
+        main()

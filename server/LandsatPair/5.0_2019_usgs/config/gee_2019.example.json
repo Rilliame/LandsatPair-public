@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "routing": "same_product_batch",
+  "batch_missions": ["LT05", "LE07", "LC08", "LC09"],
+  "python": "../../.venv_gee/Scripts/python.exe",
+  "projects": [
+    {
+      "project_id": "your-gee-project",
+      "workers": 4,
+      "endpoint": "standard",
+      "timeout_seconds": 90,
+      "enabled": true
+    }
+  ]
+}

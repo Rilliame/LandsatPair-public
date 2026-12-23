@@ -1,0 +1,155 @@
+scene scheduler=continuous mpc=1 gee=1
+extract 1998-03-01T09:00:00+00:00 item-002 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-003 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-001 complete route=example-gee-project
+scene scheduler=continuous mpc=1 gee=1
+extract 1998-03-01T09:00:00+00:00 item-001 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-002 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-003 complete route=example-gee-project
+test_each_provider_refills_while_the_other_is_still_running (test_continuous_dispatch.DispatcherTests.test_each_provider_refills_while_the_other_is_still_running) ... ok
+scene scheduler=continuous mpc=4 gee=4
+extract 1998-03-01T09:00:00+00:00 item-004 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-006 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-010 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-012 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-014 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-016 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-002 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-005 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-009 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-011 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-003 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-013 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-015 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-017 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-007 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-008 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-001 complete route=mpc
+scene scheduler=continuous mpc=4 gee=4
+extract 1998-03-01T09:00:00+00:00 item-018 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-026 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-019 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-020 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-028 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-030 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-023 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-032 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-034 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-029 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-036 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-038 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-031 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-021 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-033 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-035 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-037 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-022 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-039 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-041 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-040 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-027 complete route=mpc
+extract 1998-03-01T09:00:00+00:00 item-024 complete route=example-gee-project
+extract 1998-03-01T09:00:00+00:00 item-025 complete route=mpc
+test_pages_limit_and_committed_scenes_on_resume (test_continuous_dispatch.DispatcherTests.test_pages_limit_and_committed_scenes_on_resume) ... ok
+scene scheduler=continuous mpc=1 gee=0
+retry 1998-03-01T09:00:00+00:00 item-001 complete route=mpc
+retry 1998-03-01T09:00:00+00:00 item-003 complete route=mpc
+test_retry_only_dispatches_due_work (test_continuous_dispatch.DispatcherTests.test_retry_only_dispatches_due_work) ... ok
+test_disabled_pool_and_approval_only_routing (test_gee.GeeTests.test_disabled_pool_and_approval_only_routing) ... ok
+test_gee_success_is_committed_once (test_gee.GeeTests.test_gee_success_is_committed_once) ... ok
+GEE network cooldown project=project-example seconds=45
+GEE network cooldown project=project-example seconds=90
+GEE network recovered project=project-example
+test_network_cooldown_single_probe_backoff_and_resume (test_gee.GeeTests.test_network_cooldown_single_probe_backoff_and_resume) ... ok
+GEE network cooldown project=project-example seconds=45
+test_network_failure_falls_back_to_mpc_without_disabling_project (test_gee.GeeTests.test_network_failure_falls_back_to_mpc_without_disabling_project) ... ok
+test_same_block_routes_to_mpc_after_quota (test_gee.GeeTests.test_same_block_routes_to_mpc_after_quota) ... ok
+test_saved_evidence_requires_exact_values_and_checksum (test_gee.GeeTests.test_saved_evidence_requires_exact_values_and_checksum) ... ok
+test_batches_multiple_bands_after_mpc_sample (test_gee_batch.GeeBatchTests.test_batches_multiple_bands_after_mpc_sample) ... ok
+test_default_batch_scope_stays_landsat_5 (test_gee_batch.GeeBatchTests.test_default_batch_scope_stays_landsat_5) ... ok
+test_landsat_8_and_9_batch_visible_swir_thermal_and_qa (test_gee_batch.GeeBatchTests.test_landsat_8_and_9_batch_visible_swir_thermal_and_qa) ... ok
+test_mask_mismatch_is_local_to_one_band (test_gee_batch.GeeBatchTests.test_mask_mismatch_is_local_to_one_band) ... ok
+test_worker_rejects_cross_sensor_or_unqualified_batch_bands (test_gee_batch.GeeBatchTests.test_worker_rejects_cross_sensor_or_unqualified_batch_bands) ... ok
+month_writer=1 thread=12672 batch=32 flush_ms=1 capacity=256
+writer busy code=SQLITE_BUSY scenes=[1] attempt=1
+writer drained commits=1 operations=1 retries=1
+test_actual_busy_then_release (test_month_writer.MonthWriterTests.test_actual_busy_then_release) ... ok
+month_writer=1 thread=23464 batch=32 flush_ms=200 capacity=256
+scene error scene=1 lane=gee code=WriteBusy
+deferred scene=1 persisted=pending owner=gee
+extract 2023-09-12 5 complete route=mpc
+extract 2023-09-12 6 complete route=mpc
+extract 2023-09-12 2 complete route=gee
+extract 2023-09-12 7 complete route=mpc
+extract 2023-09-12 3 complete route=gee
+extract 2023-09-12 8 complete route=mpc
+extract 2023-09-12 4 complete route=gee
+extract 2023-09-12 1 complete route=gee
+writer drained commits=17 operations=17 retries=0
+test_defer_one_scene_and_keep_dispatching (test_month_writer.MonthWriterTests.test_defer_one_scene_and_keep_dispatching) ... ok
+month_writer=1 thread=34840 batch=32 flush_ms=5 capacity=256
+writer failure scenes=[1] code=ValueError
+writer drained commits=1 operations=1 retries=0
+test_failed_block_prevents_completion (test_month_writer.MonthWriterTests.test_failed_block_prevents_completion) ... ok
+month_writer=1 thread=32836 batch=32 flush_ms=20 capacity=16
+writer drained commits=24 operations=536 retries=0
+test_parallel_blocks_and_durable_ack (test_month_writer.MonthWriterTests.test_parallel_blocks_and_durable_ack) ... ok
+month_writer=1 thread=30656 batch=32 flush_ms=200 capacity=256
+writer busy code=SQLITE_BUSY_SNAPSHOT scenes=[] attempt=1
+writer drained commits=1 operations=1 retries=1
+test_rollback_snapshot_replays_transaction_once (test_month_writer.MonthWriterTests.test_rollback_snapshot_replays_transaction_once) ... ok
+test_404_transfers_once_with_no_mixed_cells (test_outage_guard.OutageTests.test_404_transfers_once_with_no_mixed_cells) ... ok
+network pause lane=mpc reason=connection_failure delay=45s both_paused=False
+network pause lane=gee reason=gee_network delay=45s both_paused=True
+network pause lane=mpc reason=timeout delay=90s both_paused=True
+network read probe succeeded lane=mpc; dispatch resumed
+test_both_down_probe_failure_waits_until_verified_recovery (test_outage_guard.OutageTests.test_both_down_probe_failure_waits_until_verified_recovery) ... ok
+GEE network cooldown project=test-project seconds=45
+extract 2023-02-23 id complete route=gee
+test_cooldown_never_claims_gee_only_scene (test_outage_guard.OutageTests.test_cooldown_never_claims_gee_only_scene) ... ok
+test_landsat7_shared_preference_does_not_change_ownership (test_outage_guard.OutageTests.test_landsat7_shared_preference_does_not_change_ownership) ... ok
+extract 2023-02-23 id transferred_network_to_gee route=mpc
+extract 2023-02-23 id complete route=gee
+test_live_network_failure_goes_to_gee (test_outage_guard.OutageTests.test_live_network_failure_goes_to_gee) ... ok
+test_mismatched_asset_cannot_take_over (test_outage_guard.OutageTests.test_mismatched_asset_cannot_take_over) ... ok
+network pause lane=mpc reason=connection_failure delay=45s both_paused=False
+dispatch batch=2023-02-01 until=2023-02-11 mpc_only=1 mpc_owned=0 gee_owned=0 gee_preferred=0 shared=0
+dispatch batch=2023-02-11 until=2023-02-21 mpc_only=0 mpc_owned=0 gee_owned=0 gee_preferred=0 shared=0
+dispatch batch=2023-02-21 until=2023-03-01 mpc_only=0 mpc_owned=0 gee_owned=1 gee_preferred=0 shared=0
+extract 2023-02-25 id2 complete route=gee
+test_mpc_cooldown_does_not_block_next_window (test_outage_guard.OutageTests.test_mpc_cooldown_does_not_block_next_window) ... ok
+test_network_rejects_unsafe_transfers (test_outage_guard.OutageTests.test_network_rejects_unsafe_transfers) ... ok
+resume scene=1 transferred_network_to_gee
+test_network_restart_and_single_owner (test_outage_guard.OutageTests.test_network_restart_and_single_owner) ... ok
+test_network_transfer_rolls_back_on_write_failure (test_outage_guard.OutageTests.test_network_transfer_rolls_back_on_write_failure) ... ok
+dispatch batch=2023-02-01 until=2023-02-11 mpc_only=1 mpc_owned=0 gee_owned=0 gee_preferred=0 shared=0
+dispatch batch=2023-02-11 until=2023-02-21 mpc_only=0 mpc_owned=0 gee_owned=0 gee_preferred=1 shared=0
+extract 2023-02-12 id2 complete route=gee
+dispatch batch=2023-02-21 until=2023-03-01 mpc_only=0 mpc_owned=0 gee_owned=0 gee_preferred=0 shared=0
+extract 2023-02-03 id complete route=mpc
+test_overlapping_windows_without_duplicate_claims (test_outage_guard.OutageTests.test_overlapping_windows_without_duplicate_claims) ... ok
+dispatch preflight batch=2023-02-21 attempt=6 error=network state=waiting_for_network delay=300
+test_preflight_never_mass_assigns_on_failure (test_outage_guard.OutageTests.test_preflight_never_mass_assigns_on_failure) ... ok
+test_empty_corrupt_and_unplanned_catalog_scopes (test_recovery.RecoveryTest.test_empty_corrupt_and_unplanned_catalog_scopes) ... ok
+test_resume_only_reads_failed_blocks (test_recovery.RecoveryTest.test_resume_only_reads_failed_blocks) ... ok
+test_choose_exact_match_on_one_provider (test_version_policy.VersionPolicyTests.test_choose_exact_match_on_one_provider) ... ok
+test_distinguish_physical_acquisitions (test_version_policy.VersionPolicyTests.test_distinguish_physical_acquisitions) ... ok
+test_fallback_when_both_outdated (test_version_policy.VersionPolicyTests.test_fallback_when_both_outdated) ... ok
+test_gee_exclusive_never_shared (test_version_policy.VersionPolicyTests.test_gee_exclusive_never_shared) ... ok
+test_legacy_sensor_band_boundary (test_version_policy.VersionPolicyTests.test_legacy_sensor_band_boundary) ... ok
+test_missing_is_not_complete (test_version_policy.VersionPolicyTests.test_missing_is_not_complete) ... ok
+test_shared_exact_match (test_version_policy.VersionPolicyTests.test_shared_exact_match) ... ok
+test_failed_bands_become_due_without_losing_block_identity (test_worker_recovery.WorkerRecovery.test_failed_bands_become_due_without_losing_block_identity) ... ok
+test_hard_failures_still_pause (test_worker_recovery.WorkerRecovery.test_hard_failures_still_pause) ... ok
+GEE worker_error op=read_batch product=LC08_L2SP_010020_20230101_20230120_02_T1 attempt=1 type=unknown
+GEE worker_error op=read_batch product=LC08_L2SP_010020_20230101_20230120_02_T1 attempt=2 type=unknown
+GEE network cooldown project=project-example seconds=45
+GEE network recovered project=project-example
+test_repeated_failure_cools_down_and_pixel_probe_recovers (test_worker_recovery.WorkerRecovery.test_repeated_failure_cools_down_and_pixel_probe_recovers) ... ok
+GEE worker_error op=read_batch product=LC08_L2SP_010020_20230101_20230120_02_T1 attempt=1 type=unknown
+test_single_failure_replays_same_request_without_project_pause (test_worker_recovery.WorkerRecovery.test_single_failure_replays_same_request_without_project_pause) ... ok
+
+----------------------------------------------------------------------
+Ran 44 tests in 4.147s
+
+OK
